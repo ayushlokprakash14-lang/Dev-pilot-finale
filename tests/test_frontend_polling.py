@@ -262,3 +262,175 @@ const sandbox = {
         check=False,
     )
     assert proc.returncode == 0, f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_frontend_app_js_workspace_settings_switch_and_validation() -> None:
+    """Verify Workspace Settings UI displays workspace, validates errors, switches, and refreshes files."""
+    js_path = _PROJECT_ROOT / "frontend" / "app.js"
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = new Map();
+function makeElement(id) {
+  const listeners = {};
+  const attrs = {};
+  return {
+    id,
+    textContent: "",
+    value: "",
+    hidden: false,
+    disabled: false,
+    className: "",
+    max: 30,
+    firstChild: null,
+    children: [],
+    classList: { add() {}, remove() {} },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] || ""; },
+    appendChild(child) {
+      this.children.push(child);
+      this.firstChild = this.children[0] || null;
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      this.firstChild = this.children[0] || null;
+    },
+    addEventListener(type, fn) {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
+    focus() {},
+    _listeners: listeners,
+    _attrs: attrs,
+  };
+}
+
+const storage = new Map();
+let activeWorkspace = "/workspace/one";
+let fileListRefreshCount = 0;
+
+function jsonResponse(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: String(status),
+    async text() { return JSON.stringify(body); },
+  };
+}
+
+const sandbox = {
+  console,
+  URLSearchParams,
+  encodeURIComponent,
+  Set,
+  Date,
+  Math,
+  JSON,
+  Error,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  document: {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, makeElement(id));
+      return elements.get(id);
+    },
+    createElement(tag) { return makeElement(tag); },
+    querySelectorAll() { return []; },
+  },
+  window: {
+    localStorage: {
+      getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+      setItem(k, v) { storage.set(k, String(v)); },
+      removeItem(k) { storage.delete(k); },
+    },
+  },
+  fetch: async (url, opts = {}) => {
+    if (url === "/health") {
+      return jsonResponse(200, { status: "ok" });
+    }
+    if (url === "/api/v1/system/info") {
+      return jsonResponse(200, {
+        gemini_configured: true,
+        gemini_model: "gemini-2.5-flash",
+        require_approval_for_risky_ops: true,
+        workspace_root: activeWorkspace,
+        max_agent_steps: 30,
+        max_retries: 3,
+        max_consecutive_planning_failures: 2,
+      });
+    }
+    if (url === "/api/v1/workspace" && opts.method === "PUT") {
+      const payload = JSON.parse(opts.body);
+      if (payload.workspace_root === "/missing/dir") {
+        return jsonResponse(400, {
+          error: { code: "INVALID_WORKSPACE_PATH", message: "Workspace directory does not exist." },
+        });
+      }
+      activeWorkspace = payload.workspace_root;
+      return jsonResponse(200, {
+        workspace_root: activeWorkspace,
+        persisted: true,
+        can_switch: true,
+        active_runs_count: 0,
+        message: `Workspace switched to ${activeWorkspace}`,
+      });
+    }
+    if (url === "/api/v1/workspace/files") {
+      fileListRefreshCount += 1;
+      return jsonResponse(200, {
+        entries: activeWorkspace === "/workspace/two"
+          ? [{ path: "from_two.py", type: "file", size_bytes: 12 }]
+          : [{ path: "from_one.py", type: "file", size_bytes: 8 }],
+      });
+    }
+    if (url === "/api/v1/agent/runs") {
+      return jsonResponse(200, []);
+    }
+    return jsonResponse(404, { error: { code: "NOT_FOUND", message: "Not found" } });
+  },
+};
+
+(async () => {
+  const code = fs.readFileSync(process.argv[1], "utf8");
+  vm.runInNewContext(code, sandbox);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.strictEqual(elements.get("workspace-path").textContent, "/workspace/one");
+  assert.strictEqual(elements.get("workspace-input").value, "/workspace/one");
+  const initialCount = fileListRefreshCount;
+
+  // 1. Blank input validation error
+  elements.get("workspace-input").value = "   ";
+  await elements.get("workspace-form")._listeners.submit[0]({ preventDefault() {} });
+  assert.strictEqual(elements.get("workspace-feedback").hidden, false);
+  assert.ok(elements.get("workspace-feedback").className.includes("alert-error"));
+
+  // 2. Backend rejection keeps active workspace unchanged and shows error
+  elements.get("workspace-input").value = "/missing/dir";
+  await elements.get("workspace-form")._listeners.submit[0]({ preventDefault() {} });
+  assert.strictEqual(elements.get("workspace-path").textContent, "/workspace/one");
+  assert.ok(elements.get("workspace-feedback").className.includes("alert-error"));
+  assert.ok(elements.get("workspace-feedback").textContent.includes("INVALID_WORKSPACE_PATH"));
+
+  // 3. Valid switch updates displayed workspace, shows success, and refreshes file explorer
+  elements.get("workspace-input").value = "/workspace/two";
+  await elements.get("workspace-form")._listeners.submit[0]({ preventDefault() {} });
+  assert.strictEqual(elements.get("workspace-path").textContent, "/workspace/two");
+  assert.ok(elements.get("workspace-feedback").className.includes("alert-success"));
+  assert.ok(elements.get("workspace-feedback").textContent.includes("/workspace/two"));
+  assert.ok(fileListRefreshCount > initialCount);
+  assert.strictEqual(elements.get("workspace-count-badge").textContent, "1");
+})();
+"""
+    proc = subprocess.run(
+        ["node", "-e", harness, str(js_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

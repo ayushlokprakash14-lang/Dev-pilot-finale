@@ -39,14 +39,45 @@
         </dl>
       </div>
 
-      <div class="workspace-bar">
-        <div class="workspace-meta">
-          <span class="workspace-label">Configured Workspace:</span>
-          <code id="workspace-path" class="workspace-path">Loading...</code>
+      <div class="workspace-bar" role="region" aria-label="Workspace Settings">
+        <div class="workspace-top-row">
+          <div class="workspace-meta">
+            <span class="workspace-label">Configured Workspace:</span>
+            <code id="workspace-path" class="workspace-path">Loading...</code>
+          </div>
+          <button type="button" id="refresh-workspace-btn" class="btn btn-secondary btn-sm">
+            Refresh Workspace
+          </button>
         </div>
-        <button type="button" id="refresh-workspace-btn" class="btn btn-secondary btn-sm">
-          Refresh Workspace
-        </button>
+
+        <form id="workspace-form" class="workspace-form" novalidate>
+          <label for="workspace-input" class="workspace-form-label">
+            Workspace Directory (Absolute Path)
+          </label>
+          <div class="workspace-form-controls">
+            <input
+              type="text"
+              id="workspace-input"
+              name="workspace_root"
+              class="text-input workspace-input"
+              maxlength="1024"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Enter an existing absolute directory path (e.g. C:\Projects\MyApp or /path/to/project)"
+            />
+            <button type="submit" id="apply-workspace-btn" class="btn btn-primary btn-sm">
+              Apply Workspace
+            </button>
+          </div>
+        </form>
+
+        <div
+          id="workspace-feedback"
+          class="alert workspace-feedback"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></div>
       </div>
     </header>
 

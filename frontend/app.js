@@ -5,11 +5,14 @@
 
   const state = {
     activeRunId: null,
+    activeRunWorkspace: null,
+    currentWorkspaceRoot: null,
     pollTimer: null,
     pollInFlight: false,
     pollGeneration: 0,
     selectedFilePath: null,
     submittingApproval: false,
+    switchingWorkspace: false,
     maxAgentSteps: null,
     maxRetries: null,
     maxPlanningFailures: null,
@@ -21,6 +24,10 @@
     approvalPolicyStatus: document.getElementById("approval-policy-status"),
     limitsStatus: document.getElementById("limits-status"),
     workspacePath: document.getElementById("workspace-path"),
+    workspaceForm: document.getElementById("workspace-form"),
+    workspaceInput: document.getElementById("workspace-input"),
+    applyWorkspaceBtn: document.getElementById("apply-workspace-btn"),
+    workspaceFeedback: document.getElementById("workspace-feedback"),
     refreshWorkspaceBtn: document.getElementById("refresh-workspace-btn"),
     taskForm: document.getElementById("task-form"),
     objectiveInput: document.getElementById("objective-input"),
@@ -98,6 +105,61 @@
     els.errorBanner.hidden = true;
   }
 
+  function showWorkspaceFeedback(message, kind = "success") {
+    if (!els.workspaceFeedback) return;
+    els.workspaceFeedback.textContent = message;
+    els.workspaceFeedback.className =
+      kind === "error"
+        ? "alert alert-error workspace-feedback"
+        : "alert alert-success workspace-feedback";
+    if (typeof els.workspaceFeedback.setAttribute === "function") {
+      els.workspaceFeedback.setAttribute("role", kind === "error" ? "alert" : "status");
+    }
+    els.workspaceFeedback.hidden = false;
+  }
+
+  function clearWorkspaceFeedback() {
+    if (!els.workspaceFeedback) return;
+    els.workspaceFeedback.textContent = "";
+    els.workspaceFeedback.hidden = true;
+  }
+
+  function resetRunDisplay() {
+    saveActiveRunId(null);
+    state.activeRunWorkspace = null;
+    els.runIdLabel.hidden = true;
+    els.runIdLabel.textContent = "";
+    els.runStatusBadge.className = "badge badge-neutral";
+    els.runStatusBadge.textContent = "IDLE";
+    els.metricState.textContent = "Idle";
+    els.metricSteps.textContent = "0";
+    els.metricRetries.textContent = "0";
+    els.metricRemaining.textContent = "—";
+    els.metricVerified.textContent = "Not Run";
+    els.executionProgress.value = 0;
+    els.progressText.textContent = "0%";
+    els.finalSummaryBox.hidden = true;
+    els.finalSummaryText.textContent = "";
+    els.approvalPanel.hidden = true;
+    els.planBadge.className = "badge badge-neutral";
+    els.planBadge.textContent = "None";
+    els.planSummary.textContent = "Submit an objective to generate a structured execution plan.";
+    clearChildren(els.planStepsList);
+    els.traceCountBadge.textContent = "0 entries";
+    els.traceEmpty.hidden = false;
+    clearChildren(els.executionLogList);
+    els.verificationBadge.className = "badge badge-neutral";
+    els.verificationBadge.textContent = "Pending";
+    els.verificationSummary.textContent =
+      "Verification checks actual files on disk inside the configured workspace before reporting completion.";
+    clearChildren(els.verificationEvidenceList);
+    els.modifiedCountBadge.textContent = "0";
+    els.modifiedEmpty.hidden = false;
+    clearChildren(els.modifiedFilesList);
+    els.runBtn.disabled = false;
+    els.runBtn.textContent = "Run Task";
+  }
+
   async function apiFetch(url, options = {}) {
     const response = await fetch(url, {
       headers: { "Content-Type": "application/json", ...(options.headers || {}) },
@@ -129,15 +191,19 @@
       case "passed":
       case "succeeded":
       case "approved":
+      case "cached_unchanged":
         return "badge badge-success";
       case "awaiting_approval":
       case "interrupted":
       case "retrying":
+      case "replanned":
+      case "partial":
         return "badge badge-warning";
       case "failed":
       case "error":
       case "rejected":
       case "skipped_duplicate":
+      case "skipped_parallel_conflict":
         return "badge badge-error";
       case "planning":
       case "executing":
@@ -145,6 +211,7 @@
       case "pending":
       case "started":
       case "in_progress":
+      case "planned":
         return "badge badge-info";
       default:
         return "badge badge-neutral";
@@ -183,10 +250,13 @@
       return;
     }
 
-    els.planSummary.textContent = plan.summary;
+    els.planSummary.textContent = plan.replan_reason
+      ? `${plan.summary} (Rev ${plan.revision || 1}: ${plan.replan_reason})`
+      : plan.summary;
     const steps = Array.isArray(plan.steps) ? plan.steps : [];
     els.planBadge.className = "badge badge-info";
-    els.planBadge.textContent = `${steps.length} step${steps.length === 1 ? "" : "s"}`;
+    const revTag = plan.revision && plan.revision > 1 ? ` · Rev ${plan.revision}` : "";
+    els.planBadge.textContent = `${steps.length} step${steps.length === 1 ? "" : "s"}${revTag}`;
 
     const toolActionsExecuted = (run.execution_log || []).filter((e) =>
       e.action.startsWith("tool:")
@@ -238,6 +308,9 @@
       li.appendChild(head);
 
       const details = entry.details || {};
+      if (details.rationale) {
+        li.appendChild(createEl("p", "muted-text", `Why: ${details.rationale}`));
+      }
       if (details.arguments !== undefined) {
         const argWrap = createEl("div", "code-block-wrapper");
         argWrap.appendChild(createEl("span", "field-label", "Arguments"));
@@ -333,6 +406,7 @@
   function renderRun(run) {
     if (!run) return;
 
+    state.activeRunWorkspace = run.workspace_root || state.currentWorkspaceRoot || null;
     if (run.run_id) {
       els.runIdLabel.hidden = false;
       els.runIdLabel.textContent = `Run: ${run.run_id}`;
@@ -378,7 +452,12 @@
 
     if (run.final_summary) {
       els.finalSummaryBox.hidden = false;
-      els.finalSummaryText.textContent = run.final_summary;
+      els.finalSummaryText.textContent = run.stop_reason
+        ? `${run.final_summary}\n\nStop reason: ${run.stop_reason}`
+        : run.final_summary;
+    } else if (run.stop_reason && run.status !== "failed" && run.status !== "interrupted") {
+      els.finalSummaryBox.hidden = false;
+      els.finalSummaryText.textContent = `Status note: ${run.stop_reason}`;
     } else {
       els.finalSummaryBox.hidden = true;
       els.finalSummaryText.textContent = "";
@@ -451,9 +530,13 @@
       state.maxAgentSteps = info.max_agent_steps;
       state.maxRetries = info.max_retries;
       state.maxPlanningFailures = info.max_consecutive_planning_failures;
+      state.currentWorkspaceRoot = info.workspace_root;
       els.limitsStatus.textContent =
         `${info.max_agent_steps} steps / ${info.max_retries} retries / ${info.max_consecutive_planning_failures} plan fails`;
       els.workspacePath.textContent = info.workspace_root;
+      if (els.workspaceInput && !els.workspaceInput.value.trim()) {
+        els.workspaceInput.value = info.workspace_root;
+      }
     } catch (err) {
       els.healthStatus.textContent = "Offline";
       els.healthStatus.className = "status-text status-err";
@@ -676,7 +759,70 @@
     });
   });
 
+  async function applyWorkspace(event) {
+    if (event) event.preventDefault();
+    if (state.switchingWorkspace) return;
+    clearWorkspaceFeedback();
+    clearError();
+
+    const candidate = (els.workspaceInput?.value || "").trim();
+    if (!candidate) {
+      showWorkspaceFeedback("Please enter an absolute workspace directory path.", "error");
+      if (els.workspaceInput) els.workspaceInput.focus();
+      return;
+    }
+
+    state.switchingWorkspace = true;
+    if (els.applyWorkspaceBtn) {
+      els.applyWorkspaceBtn.disabled = true;
+      els.applyWorkspaceBtn.textContent = "Applying...";
+    }
+
+    try {
+      const result = await apiFetch("/api/v1/workspace", {
+        method: "PUT",
+        body: JSON.stringify({ workspace_root: candidate }),
+      });
+
+      state.currentWorkspaceRoot = result.workspace_root;
+      els.workspacePath.textContent = result.workspace_root;
+      if (els.workspaceInput) {
+        els.workspaceInput.value = result.workspace_root;
+      }
+
+      state.selectedFilePath = null;
+      els.previewFilePath.textContent = "None selected";
+      els.filePreviewContent.textContent = "Select a workspace file to inspect its contents.";
+
+      if (
+        state.activeRunId &&
+        state.activeRunWorkspace &&
+        state.activeRunWorkspace !== result.workspace_root
+      ) {
+        stopPolling();
+        resetRunDisplay();
+      }
+
+      await Promise.all([loadSystemStatus(), loadWorkspaceFiles(), loadRecentRuns()]);
+      showWorkspaceFeedback(
+        result.message || `Workspace switched to ${result.workspace_root}`,
+        "success"
+      );
+    } catch (err) {
+      showWorkspaceFeedback(err.message || "Failed to update workspace.", "error");
+    } finally {
+      state.switchingWorkspace = false;
+      if (els.applyWorkspaceBtn) {
+        els.applyWorkspaceBtn.disabled = false;
+        els.applyWorkspaceBtn.textContent = "Apply Workspace";
+      }
+    }
+  }
+
   els.taskForm.addEventListener("submit", submitTask);
+  if (els.workspaceForm) {
+    els.workspaceForm.addEventListener("submit", applyWorkspace);
+  }
   els.objectiveInput.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       submitTask(event);

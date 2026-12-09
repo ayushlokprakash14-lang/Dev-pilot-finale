@@ -13,6 +13,17 @@ from app.security import SecurityPolicy, WorkspaceGuard
 from app.tools import create_default_tool_registry
 
 
+_BLOCKING_RUN_STATES: frozenset[AgentState] = frozenset(
+    {
+        AgentState.PENDING,
+        AgentState.PLANNING,
+        AgentState.EXECUTING,
+        AgentState.VERIFYING,
+        AgentState.AWAITING_APPROVAL,
+    }
+)
+
+
 class RunManager:
     """Manages active, persisted, and resumable DevPilot runs."""
 
@@ -67,9 +78,11 @@ class RunManager:
         session: AgentSession,
         orchestrator: AgentOrchestrator,
     ) -> None:
+        self._persist_session(session, orchestrator)
         with self._lock:
             self._snapshots[run_id] = snapshot
-        self._persist_session(session, orchestrator)
+            if snapshot.status not in _BLOCKING_RUN_STATES:
+                self._resuming.discard(run_id)
 
     def start_run(
         self,
@@ -85,6 +98,7 @@ class RunManager:
         session = AgentSession(
             run_id=run_id,
             objective=cleaned,
+            workspace_root=str(orchestrator.security_policy.workspace_guard.workspace_root),
             status=AgentState.PENDING,
             max_steps=orchestrator.max_steps,
             max_retries=orchestrator.max_retries,
@@ -106,16 +120,18 @@ class RunManager:
                         run_id, snap, session, orchestrator
                     ),
                 )
+                self._persist_session(completed_session, orchestrator)
+                final_snap = completed_session.to_result()
                 with self._lock:
                     self._sessions[run_id] = completed_session
-                    self._snapshots[run_id] = completed_session.to_result()
-                self._persist_session(completed_session, orchestrator)
+                    self._snapshots[run_id] = final_snap
             except Exception as exc:  # Defensive boundary so worker never dies silently
-                with self._lock:
-                    session.status = AgentState.FAILED
-                    session.error = orchestrator._sanitize_text(str(exc))
-                    self._snapshots[run_id] = session.to_result()
+                session.status = AgentState.FAILED
+                session.error = orchestrator._sanitize_text(str(exc))
                 self._persist_session(session, orchestrator)
+                fail_snap = session.to_result()
+                with self._lock:
+                    self._snapshots[run_id] = fail_snap
 
         thread = threading.Thread(target=_worker, name=f"devpilot-run-{run_id[:8]}", daemon=True)
         with self._lock:
@@ -159,6 +175,23 @@ class RunManager:
         )
         return snapshots[:limit]
 
+    def active_blocking_runs_count(self) -> int:
+        """Count active or awaiting-approval runs across live memory and SQLite store."""
+        blocking_ids: set[str] = set()
+        if self._store is not None:
+            blocking_ids.update(self._store.list_blocking_run_ids())
+        with self._lock:
+            for run_id, sess in self._sessions.items():
+                snap = self._snapshots.get(run_id)
+                status = snap.status if snap is not None else sess.status
+                if status in _BLOCKING_RUN_STATES or run_id in self._resuming:
+                    blocking_ids.add(run_id)
+                else:
+                    blocking_ids.discard(run_id)
+            for run_id in self._resuming:
+                blocking_ids.add(run_id)
+        return len(blocking_ids)
+
     def submit_approval(
         self,
         run_id: str,
@@ -185,6 +218,17 @@ class RunManager:
                     f"Run '{run_id}' was not found.",
                     error_code="RUN_NOT_FOUND",
                     status_code=404,
+                )
+
+            if (
+                settings is not None
+                and session.workspace_root is not None
+                and session.workspace_root != str(settings.workspace_root.resolve())
+            ):
+                raise DevPilotError(
+                    "Run belongs to a different workspace and cannot operate in the active workspace.",
+                    error_code="WORKSPACE_MISMATCH",
+                    status_code=409,
                 )
 
             if orchestrator is None:
@@ -262,16 +306,20 @@ class RunManager:
                         run_id, snap, session, orchestrator
                     ),
                 )
+                self._persist_session(updated, orchestrator)
+                final_snap = updated.to_result()
                 with self._lock:
                     self._sessions[run_id] = updated
-                    self._snapshots[run_id] = updated.to_result()
-                self._persist_session(updated, orchestrator)
+                    self._snapshots[run_id] = final_snap
+                    self._resuming.discard(run_id)
             except Exception as exc:
-                with self._lock:
-                    session.status = AgentState.FAILED
-                    session.error = orchestrator._sanitize_text(str(exc))
-                    self._snapshots[run_id] = session.to_result()
+                session.status = AgentState.FAILED
+                session.error = orchestrator._sanitize_text(str(exc))
                 self._persist_session(session, orchestrator)
+                fail_snap = session.to_result()
+                with self._lock:
+                    self._snapshots[run_id] = fail_snap
+                    self._resuming.discard(run_id)
             finally:
                 with self._lock:
                     self._resuming.discard(run_id)

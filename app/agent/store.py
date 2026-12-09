@@ -7,6 +7,7 @@ import sqlite3
 import threading
 from typing import Any, Literal
 
+from app.agent.context import ContextManager
 from app.agent.llm import ConversationMessage, ExecutionPlan, PlannedToolCall, ToolObservation
 from app.agent.orchestrator import AgentRunResult, AgentSession, AgentState, ExecutionLogEntry
 from app.models.errors import DevPilotError
@@ -18,6 +19,10 @@ _ACTIVE_STATE_VALUES: tuple[str, ...] = (
     AgentState.PLANNING.value,
     AgentState.EXECUTING.value,
     AgentState.VERIFYING.value,
+)
+_BLOCKING_STATE_VALUES: tuple[str, ...] = (
+    *_ACTIVE_STATE_VALUES,
+    AgentState.AWAITING_APPROVAL.value,
 )
 
 
@@ -46,6 +51,7 @@ class SQLiteRunStore:
                     CREATE TABLE IF NOT EXISTS runs (
                         run_id TEXT PRIMARY KEY,
                         objective TEXT NOT NULL,
+                        workspace_root TEXT,
                         status TEXT NOT NULL,
                         plan_json TEXT,
                         final_summary TEXT,
@@ -67,12 +73,27 @@ class SQLiteRunStore:
                         file_expectations_json TEXT NOT NULL DEFAULT '[]',
                         consumed_approval_ids_json TEXT NOT NULL DEFAULT '[]',
                         completed_mutations_json TEXT NOT NULL DEFAULT '[]',
+                        context_json TEXT NOT NULL DEFAULT '{}',
+                        stop_reason TEXT,
                         error TEXT,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     )
                     """
                 )
+                # Safe additive schema migration for pre-Phase-6 DBs
+                existing_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(runs);").fetchall()
+                }
+                if "context_json" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE runs ADD COLUMN context_json TEXT NOT NULL DEFAULT '{}';"
+                    )
+                if "stop_reason" not in existing_cols:
+                    conn.execute("ALTER TABLE runs ADD COLUMN stop_reason TEXT;")
+                if "workspace_root" not in existing_cols:
+                    conn.execute("ALTER TABLE runs ADD COLUMN workspace_root TEXT;")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs (created_at DESC);"
                 )
@@ -119,6 +140,7 @@ class SQLiteRunStore:
         return AgentSession(
             run_id=row["run_id"],
             objective=row["objective"],
+            workspace_root=row["workspace_root"],
             status=AgentState(row["status"]),
             plan=ExecutionPlan.model_validate(plan_raw) if plan_raw else None,
             final_summary=row["final_summary"],
@@ -160,6 +182,10 @@ class SQLiteRunStore:
             ],
             consumed_approval_ids=set(json.loads(row["consumed_approval_ids_json"])),
             completed_mutations=set(json.loads(row["completed_mutations_json"])),
+            context_manager=ContextManager.model_validate(
+                json.loads(row["context_json"]) if row["context_json"] else {}
+            ),
+            stop_reason=row["stop_reason"],
             error=row["error"],
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
@@ -208,7 +234,7 @@ class SQLiteRunStore:
                 conn.execute(
                     """
                     INSERT INTO runs (
-                        run_id, objective, status, plan_json, final_summary,
+                        run_id, objective, workspace_root, status, plan_json, final_summary,
                         steps_executed, retries_used, planning_failures,
                         max_steps, max_retries, max_consecutive_planning_failures,
                         execution_log_json, modified_files_json, verification_results_json,
@@ -216,8 +242,9 @@ class SQLiteRunStore:
                         pending_remaining_calls_json, pending_observations_json,
                         history_json, file_expectations_json,
                         consumed_approval_ids_json, completed_mutations_json,
+                        context_json, stop_reason,
                         error, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(run_id) DO UPDATE SET
                         status = excluded.status,
                         plan_json = excluded.plan_json,
@@ -240,12 +267,15 @@ class SQLiteRunStore:
                         file_expectations_json = excluded.file_expectations_json,
                         consumed_approval_ids_json = excluded.consumed_approval_ids_json,
                         completed_mutations_json = excluded.completed_mutations_json,
+                        context_json = excluded.context_json,
+                        stop_reason = excluded.stop_reason,
                         error = excluded.error,
                         updated_at = excluded.updated_at
                     """,
                     (
                         session.run_id,
                         self._scrub_text(session.objective, extra_secrets),
+                        session.workspace_root,
                         session.status.value,
                         plan_json,
                         self._scrub_text(session.final_summary, extra_secrets),
@@ -267,6 +297,10 @@ class SQLiteRunStore:
                         expectations_json,
                         json.dumps(sorted(session.consumed_approval_ids)),
                         json.dumps(sorted(session.completed_mutations)),
+                        self._scrub_json(
+                            session.context_manager.model_dump(mode="json"), extra_secrets
+                        ),
+                        self._scrub_text(session.stop_reason, extra_secrets),
                         self._scrub_text(session.error, extra_secrets),
                         session.created_at.isoformat(),
                         session.updated_at.isoformat(),
@@ -311,6 +345,17 @@ class SQLiteRunStore:
         """Load a read-only AgentRunResult snapshot by run_id."""
         session = self.get_session(run_id)
         return session.to_result() if session is not None else None
+
+    def list_blocking_run_ids(self) -> set[str]:
+        """Return run IDs currently in active or awaiting-approval states."""
+        placeholders = ",".join("?" for _ in _BLOCKING_STATE_VALUES)
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT run_id FROM runs WHERE status IN ({placeholders})",
+                    _BLOCKING_STATE_VALUES,
+                ).fetchall()
+                return {str(row["run_id"]) for row in rows}
 
     def list_snapshots(self, *, limit: int = 20) -> list[AgentRunResult]:
         """List persisted runs newest-first."""

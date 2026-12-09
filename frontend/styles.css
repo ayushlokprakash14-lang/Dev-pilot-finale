@@ -152,8 +152,14 @@ body {
 .workspace-bar {
   max-width: 1400px;
   margin: 0 auto;
-  padding: 0.6rem 1.25rem 0.85rem;
+  padding: 0.7rem 1.25rem 0.9rem;
   border-top: 1px solid var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.workspace-top-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -169,10 +175,36 @@ body {
   min-width: 0;
 }
 
-.workspace-label {
+.workspace-label,
+.workspace-form-label {
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--text-muted);
+}
+
+.workspace-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.workspace-form-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.workspace-input {
+  flex: 1 1 320px;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 0.85rem;
+  padding: 0.42rem 0.65rem;
+}
+
+.workspace-feedback {
+  margin-top: 0;
 }
 
 .workspace-path {
@@ -401,6 +433,12 @@ textarea {
   background: var(--error-bg);
   color: var(--error-text);
   border: 1px solid #f87171;
+}
+
+.alert-success {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border: 1px solid #86efac;
 }
 
 .metrics-grid {

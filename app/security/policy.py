@@ -1,10 +1,11 @@
 """Security policy contracts, workspace containment, and secret redaction."""
 
 from enum import StrEnum
+import os
 from pathlib import Path
 import re
 
-from app.models.errors import SecurityViolationError, WorkspaceBoundaryError
+from app.models.errors import DevPilotError, SecurityViolationError, WorkspaceBoundaryError
 
 
 class RiskLevel(StrEnum):
@@ -156,3 +157,90 @@ class SecurityPolicy:
                 details={"executable": executable},
             )
         return normalized
+
+
+def validate_workspace_directory(candidate: str | Path) -> Path:
+    """Validate and canonicalize a candidate workspace root directory path."""
+    if isinstance(candidate, Path):
+        cleaned: str | Path = candidate
+    elif isinstance(candidate, str):
+        cleaned = candidate.strip()
+        if not cleaned:
+            raise DevPilotError(
+                "Workspace path must not be blank.",
+                error_code="INVALID_WORKSPACE_PATH",
+                status_code=400,
+            )
+    else:
+        raise DevPilotError(
+            "Workspace path must be a string path.",
+            error_code="INVALID_WORKSPACE_PATH",
+            status_code=400,
+        )
+
+    raw_str = WorkspaceGuard._validate_raw_path_syntax(cleaned)
+    raw_path = Path(raw_str)
+
+    if ".." in raw_path.parts:
+        raise WorkspaceBoundaryError(
+            "Workspace path must not contain traversal segments ('..')."
+        )
+
+    if not raw_path.is_absolute():
+        raise DevPilotError(
+            "Workspace path must be an absolute directory path.",
+            error_code="INVALID_WORKSPACE_PATH",
+            status_code=400,
+        )
+
+    try:
+        is_symlink = raw_path.is_symlink()
+    except OSError:
+        is_symlink = False
+    if is_symlink:
+        raise WorkspaceBoundaryError(
+            "Workspace path must reference a real directory, not a symbolic link."
+        )
+
+    try:
+        resolved = raw_path.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise DevPilotError(
+            "Workspace directory does not exist.",
+            error_code="INVALID_WORKSPACE_PATH",
+            status_code=400,
+        ) from exc
+    except (OSError, RuntimeError) as exc:
+        raise DevPilotError(
+            "Workspace path could not be resolved.",
+            error_code="INVALID_WORKSPACE_PATH",
+            status_code=400,
+        ) from exc
+
+    if not resolved.is_dir():
+        raise DevPilotError(
+            "Workspace path must point to an existing directory.",
+            error_code="INVALID_WORKSPACE_PATH",
+            status_code=400,
+        )
+
+    normalized_parts = [part.rstrip(" .").lower() for part in resolved.parts if part]
+    if any(
+        part in _PROTECTED_DIR_NAMES or part == ".env" or part.startswith(".env.")
+        for part in normalized_parts
+    ):
+        raise SecurityViolationError(
+            "Workspace root cannot be inside a protected environment or internal directory."
+        )
+
+    try:
+        with os.scandir(resolved) as entries:
+            next(entries, None)
+    except OSError as exc:
+        raise DevPilotError(
+            "Workspace directory is not accessible.",
+            error_code="INVALID_WORKSPACE_PATH",
+            status_code=400,
+        ) from exc
+
+    return resolved

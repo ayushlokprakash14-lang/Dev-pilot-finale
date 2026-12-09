@@ -75,3 +75,34 @@ class SystemInfoResponse(BaseModel):
     max_consecutive_planning_failures: int
     require_approval_for_risky_ops: bool
     tools: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class WorkspaceUpdateRequest(BaseModel):
+    """Request payload to switch the active configured workspace directory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workspace_root: str = Field(
+        min_length=1,
+        max_length=1024,
+        description="Canonical absolute path to an existing workspace directory.",
+    )
+
+    @field_validator("workspace_root")
+    @classmethod
+    def require_non_blank_workspace(cls, value: str) -> str:
+        """Reject whitespace-only workspace paths."""
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Workspace path must not be blank.")
+        return stripped
+
+
+class WorkspaceResponse(BaseModel):
+    """Active configured workspace metadata and switch readiness."""
+
+    workspace_root: str
+    persisted: bool = True
+    can_switch: bool = True
+    active_runs_count: int = 0
+    message: str | None = None

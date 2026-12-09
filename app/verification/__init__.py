@@ -3,6 +3,7 @@
 from app.verification.verifier import (
     BaseVerifier,
     FileExpectation,
+    ObjectiveVerifier,
     VerificationResult,
     VerificationStatus,
     WorkspaceFileVerifier,
@@ -12,6 +13,7 @@ from app.verification.verifier import (
 __all__ = [
     "BaseVerifier",
     "FileExpectation",
+    "ObjectiveVerifier",
     "VerificationResult",
     "VerificationStatus",
     "WorkspaceFileVerifier",

@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import threading
 from typing import Any
 from uuid import uuid4
 
@@ -15,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.agent import AgentOrchestrator, AgentRunResult, RunManager, SQLiteRunStore
-from app.config import Settings, get_settings
+from app.config import Settings, WorkspaceConfigStore, get_settings
 from app.models.common import (
     AgentRunRequest,
     ApprovalDecisionRequest,
@@ -23,6 +24,8 @@ from app.models.common import (
     ErrorResponse,
     HealthResponse,
     SystemInfoResponse,
+    WorkspaceResponse,
+    WorkspaceUpdateRequest,
 )
 from app.models.errors import DevPilotError
 from app.security import SecurityPolicy, WorkspaceGuard, redact_secrets
@@ -100,8 +103,20 @@ def _build_workspace_context(
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Application factory creating a configured FastAPI instance."""
-    resolved_settings = settings or get_settings()
-    _configure_logging(resolved_settings.log_level)
+    base_settings = settings or get_settings()
+    _configure_logging(base_settings.log_level)
+
+    run_db_path = base_settings.resolved_run_db_path
+    workspace_config_path = base_settings.resolved_workspace_config_path
+    workspace_store = WorkspaceConfigStore(workspace_config_path)
+    persisted_workspace = workspace_store.load()
+    resolved_settings = base_settings.model_copy(
+        update={
+            "workspace_root": persisted_workspace or base_settings.workspace_root,
+            "run_db_path": run_db_path,
+            "workspace_config_path": workspace_config_path,
+        }
+    )
 
     application = FastAPI(
         title=resolved_settings.app_name,
@@ -111,7 +126,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url="/redoc" if resolved_settings.environment != "production" else None,
     )
     application.state.settings = resolved_settings
-    run_store = SQLiteRunStore(resolved_settings.resolved_run_db_path)
+    application.state.workspace_store = workspace_store
+    application.state.workspace_lock = threading.RLock()
+    application.state.active_sync_runs = 0
+    run_store = SQLiteRunStore(run_db_path)
     application.state.run_store = run_store
     application.state.run_manager = RunManager(run_store=run_store)
 
@@ -220,28 +238,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/api/v1/system/info", response_model=SystemInfoResponse, tags=["system"])
     async def system_info() -> SystemInfoResponse:
         """Return non-sensitive runtime configuration, workspace info, and tool catalog."""
-        current_settings: Settings = application.state.settings
-        _, _, registry = _build_workspace_context(current_settings)
-        return SystemInfoResponse(
-            app_name=current_settings.app_name,
-            app_version=current_settings.app_version,
-            environment=current_settings.environment,
-            gemini_configured=current_settings.is_gemini_configured,
-            gemini_model=current_settings.gemini_model,
-            workspace_root=str(current_settings.workspace_root),
-            max_agent_steps=current_settings.max_agent_steps,
-            max_retries=current_settings.max_retries,
-            max_consecutive_planning_failures=current_settings.max_consecutive_planning_failures,
-            require_approval_for_risky_ops=current_settings.require_approval_for_risky_ops,
-            tools=[tool.model_dump(mode="json") for tool in registry.list_metadata()],
-        )
+        with application.state.workspace_lock:
+            current_settings: Settings = application.state.settings
+            _, _, registry = _build_workspace_context(current_settings)
+            return SystemInfoResponse(
+                app_name=current_settings.app_name,
+                app_version=current_settings.app_version,
+                environment=current_settings.environment,
+                gemini_configured=current_settings.is_gemini_configured,
+                gemini_model=current_settings.gemini_model,
+                workspace_root=str(current_settings.workspace_root),
+                max_agent_steps=current_settings.max_agent_steps,
+                max_retries=current_settings.max_retries,
+                max_consecutive_planning_failures=current_settings.max_consecutive_planning_failures,
+                require_approval_for_risky_ops=current_settings.require_approval_for_risky_ops,
+                tools=[tool.model_dump(mode="json") for tool in registry.list_metadata()],
+            )
+
+    @application.get("/api/v1/workspace", response_model=WorkspaceResponse, tags=["workspace"])
+    async def get_workspace() -> WorkspaceResponse:
+        """Return active configured workspace path and whether switching is permitted."""
+        with application.state.workspace_lock:
+            current_settings: Settings = application.state.settings
+            blocking = (
+                application.state.run_manager.active_blocking_runs_count()
+                + application.state.active_sync_runs
+            )
+            return WorkspaceResponse(
+                workspace_root=str(current_settings.workspace_root),
+                persisted=workspace_store.config_path.exists(),
+                can_switch=blocking == 0,
+                active_runs_count=blocking,
+            )
+
+    @application.put("/api/v1/workspace", response_model=WorkspaceResponse, tags=["workspace"])
+    async def update_workspace(payload: WorkspaceUpdateRequest) -> WorkspaceResponse:
+        """Validate, persist, and switch the active configured workspace directory."""
+        with application.state.workspace_lock:
+            blocking = (
+                application.state.run_manager.active_blocking_runs_count()
+                + application.state.active_sync_runs
+            )
+            if blocking > 0:
+                raise DevPilotError(
+                    "Cannot switch workspace while an agent run is actively executing or awaiting approval.",
+                    error_code="WORKSPACE_SWITCH_BLOCKED",
+                    status_code=409,
+                    details={"active_runs_count": blocking},
+                )
+            validated_root = workspace_store.save(payload.workspace_root)
+            current_settings: Settings = application.state.settings
+            application.state.settings = current_settings.model_copy(
+                update={"workspace_root": validated_root}
+            )
+            return WorkspaceResponse(
+                workspace_root=str(validated_root),
+                persisted=True,
+                can_switch=True,
+                active_runs_count=0,
+                message=f"Workspace switched to {validated_root}",
+            )
 
     @application.get("/api/v1/workspace/files", tags=["workspace"])
     async def list_workspace_files(
         directory: str = Query(default="."),
     ) -> dict[str, Any]:
         """List files inside the configured workspace via SecurityPolicy and ToolRegistry."""
-        current_settings: Settings = application.state.settings
+        with application.state.workspace_lock:
+            current_settings: Settings = application.state.settings
         _, policy, registry = _build_workspace_context(current_settings)
         return registry.execute(
             "list_files",
@@ -256,7 +320,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         end_line: int | None = Query(default=None, ge=1),
     ) -> dict[str, Any]:
         """Read a workspace file via SecurityPolicy and ToolRegistry."""
-        current_settings: Settings = application.state.settings
+        with application.state.workspace_lock:
+            current_settings: Settings = application.state.settings
         _, policy, registry = _build_workspace_context(current_settings)
         args: dict[str, Any] = {"path": path, "start_line": start_line}
         if end_line is not None:
@@ -266,17 +331,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.post("/api/v1/agent/run", response_model=AgentRunResult, tags=["agent"])
     async def run_agent(payload: AgentRunRequest) -> AgentRunResult:
         """Run the autonomous DevPilot agent synchronously and return the full result."""
-        current_settings: Settings = application.state.settings
-        _, policy, registry = _build_workspace_context(current_settings)
-        planner_factory = getattr(application.state, "planner_factory", None)
-        planner = planner_factory(current_settings) if callable(planner_factory) else None
-        orchestrator = AgentOrchestrator(
-            settings=current_settings,
-            tool_registry=registry,
-            security_policy=policy,
-            planner=planner,
-        )
-        return orchestrator.run(payload.objective)
+        with application.state.workspace_lock:
+            current_settings: Settings = application.state.settings
+            _, policy, registry = _build_workspace_context(current_settings)
+            planner_factory = getattr(application.state, "planner_factory", None)
+            planner = planner_factory(current_settings) if callable(planner_factory) else None
+            orchestrator = AgentOrchestrator(
+                settings=current_settings,
+                tool_registry=registry,
+                security_policy=policy,
+                planner=planner,
+            )
+            application.state.active_sync_runs += 1
+        try:
+            return orchestrator.run(payload.objective)
+        finally:
+            with application.state.workspace_lock:
+                application.state.active_sync_runs = max(
+                    0, application.state.active_sync_runs - 1
+                )
 
     @application.post(
         "/api/v1/agent/runs",
@@ -286,14 +359,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     async def start_agent_run(payload: AgentRunRequest) -> AgentRunResult:
         """Start an asynchronous agent run for live progress tracking and approvals."""
-        current_settings: Settings = application.state.settings
-        run_manager: RunManager = application.state.run_manager
-        planner_factory = getattr(application.state, "planner_factory", None)
-        return run_manager.start_run(
-            payload.objective,
-            settings=current_settings,
-            planner_factory=planner_factory,
-        )
+        with application.state.workspace_lock:
+            current_settings: Settings = application.state.settings
+            run_manager: RunManager = application.state.run_manager
+            planner_factory = getattr(application.state, "planner_factory", None)
+            return run_manager.start_run(
+                payload.objective,
+                settings=current_settings,
+                planner_factory=planner_factory,
+            )
 
     @application.get("/api/v1/agent/runs", response_model=list[AgentRunResult], tags=["agent"])
     async def list_agent_runs() -> list[AgentRunResult]:
@@ -320,17 +394,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         run_id: str, payload: ApprovalDecisionRequest
     ) -> AgentRunResult:
         """Approve or reject a pending high-risk operation and resume/halt safely."""
-        current_settings: Settings = application.state.settings
-        run_manager: RunManager = application.state.run_manager
-        planner_factory = getattr(application.state, "planner_factory", None)
-        return run_manager.submit_approval(
-            run_id,
-            approval_id=payload.approval_id,
-            decision=payload.decision,
-            reason=payload.reason,
-            settings=current_settings,
-            planner_factory=planner_factory,
-        )
+        with application.state.workspace_lock:
+            current_settings: Settings = application.state.settings
+            run_manager: RunManager = application.state.run_manager
+            planner_factory = getattr(application.state, "planner_factory", None)
+            return run_manager.submit_approval(
+                run_id,
+                approval_id=payload.approval_id,
+                decision=payload.decision,
+                reason=payload.reason,
+                settings=current_settings,
+                planner_factory=planner_factory,
+            )
 
     return application
 

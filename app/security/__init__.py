@@ -6,6 +6,7 @@ from app.security.policy import (
     SecurityPolicy,
     WorkspaceGuard,
     redact_secrets,
+    validate_workspace_directory,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "SecurityPolicy",
     "WorkspaceGuard",
     "redact_secrets",
+    "validate_workspace_directory",
 ]

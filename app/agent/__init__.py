@@ -1,5 +1,6 @@
 """Central agent orchestrator, planner interfaces, and Gemini integration."""
 
+from app.agent.context import ContextManager
 from app.agent.llm import (
     AgentPlanner,
     ConversationMessage,
@@ -25,6 +26,7 @@ __all__ = [
     "AgentRunResult",
     "AgentSession",
     "AgentState",
+    "ContextManager",
     "ConversationMessage",
     "ExecutionLogEntry",
     "ExecutionPlan",

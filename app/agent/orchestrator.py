@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import StrEnum
 import hashlib
+import inspect
 import json
 import logging
 from typing import Any, Literal
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from app.agent.context import ContextManager
 from app.agent.llm import (
     AgentPlanner,
     ConversationMessage,
@@ -32,15 +34,25 @@ from app.security.policy import RiskLevel, SecurityPolicy, redact_secrets
 from app.tools.registry import ToolMetadata, ToolRegistry
 from app.verification import (
     FileExpectation,
+    ObjectiveVerifier,
     VerificationResult,
     VerificationStatus,
-    WorkspaceFileVerifier,
 )
 
 logger = logging.getLogger("devpilot.agent")
 
 ApprovalHandler = Callable[[str, dict[str, Any]], bool]
 _MUTATING_TOOL_NAMES: frozenset[str] = frozenset({"create_file", "edit_file", "delete_file"})
+_REPLAN_ERROR_CODES: frozenset[str] = frozenset(
+    {"TOOL_EXECUTION_ERROR", "WORKSPACE_BOUNDARY_VIOLATION", "SECURITY_VIOLATION"}
+)
+_DEFAULT_TOOL_RATIONALES: dict[str, str] = {
+    "list_files": "Inspect workspace files and directory layout.",
+    "read_file": "Read workspace file contents to gather context.",
+    "create_file": "Create a workspace file required by the objective.",
+    "edit_file": "Apply targeted edits to an existing workspace file.",
+    "delete_file": "Remove an obsolete workspace file (requires approval).",
+}
 
 
 class AgentState(StrEnum):
@@ -72,9 +84,11 @@ class AgentRunResult(BaseModel):
 
     run_id: str | None = None
     objective: str
+    workspace_root: str | None = None
     status: AgentState
     plan: ExecutionPlan | None = None
     final_summary: str | None = None
+    stop_reason: str | None = None
     steps_executed: int = Field(default=0, ge=0)
     retries_used: int = Field(default=0, ge=0)
     planning_failures: int = Field(default=0, ge=0)
@@ -97,9 +111,11 @@ class AgentSession(BaseModel):
 
     run_id: str = Field(default_factory=lambda: uuid4().hex)
     objective: str
+    workspace_root: str | None = None
     status: AgentState = AgentState.PENDING
     plan: ExecutionPlan | None = None
     history: list[ConversationMessage] = Field(default_factory=list)
+    context_manager: ContextManager = Field(default_factory=ContextManager)
     steps_executed: int = Field(default=0, ge=0)
     retries_used: int = Field(default=0, ge=0)
     planning_failures: int = Field(default=0, ge=0)
@@ -118,6 +134,7 @@ class AgentSession(BaseModel):
     consumed_approval_ids: set[str] = Field(default_factory=set)
     completed_mutations: set[str] = Field(default_factory=set)
     final_summary: str | None = None
+    stop_reason: str | None = None
     error: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -127,9 +144,11 @@ class AgentSession(BaseModel):
         return AgentRunResult(
             run_id=self.run_id,
             objective=self.objective,
+            workspace_root=self.workspace_root,
             status=self.status,
             plan=self.plan.model_copy(deep=True) if self.plan else None,
             final_summary=self.final_summary,
+            stop_reason=self.stop_reason,
             steps_executed=self.steps_executed,
             retries_used=self.retries_used,
             planning_failures=self.planning_failures,
@@ -243,6 +262,52 @@ class AgentOrchestrator:
         )
         self._emit_update(session, on_update)
 
+    def _gather_initial_workspace_context(self, session: AgentSession) -> str | None:
+        """Inspect workspace structure prior to planning if list_files is available."""
+        try:
+            self.tool_registry.get("list_files")
+        except KeyError:
+            return None
+
+        try:
+            listing = self.tool_registry.execute(
+                "list_files",
+                {"directory": ".", "recursive": True, "max_entries": 50},
+                security_policy=self.security_policy,
+            )
+        except DevPilotError:
+            return None
+
+        session.context_manager.record_listing(listing)
+        entries = listing.get("entries") or []
+        if not entries:
+            return "Workspace is currently empty."
+        lines = [
+            f"- {entry.get('path')} ({entry.get('type')})"
+            for entry in entries[:40]
+            if isinstance(entry, dict)
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _invoke_create_plan(
+        planner: AgentPlanner,
+        *,
+        objective: str,
+        tools: list[ToolMetadata],
+        workspace_context: str | None,
+    ) -> ExecutionPlan:
+        sig = inspect.signature(planner.create_plan)
+        if "workspace_context" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            return planner.create_plan(
+                objective=objective,
+                tools=tools,
+                workspace_context=workspace_context,
+            )
+        return planner.create_plan(objective=objective, tools=tools)
+
     def _call_with_retry(
         self,
         session: AgentSession,
@@ -329,7 +394,7 @@ class AgentOrchestrator:
     def _record_file_mutation(
         self, session: AgentSession, call: PlannedToolCall, output: dict[str, Any]
     ) -> None:
-        """Track modified workspace files, duplicate guards, and disk verification expectations."""
+        """Track modified workspace files, context invalidation, and verification expectations."""
         rel_path = output.get("path")
         if not isinstance(rel_path, str):
             return
@@ -338,7 +403,8 @@ class AgentOrchestrator:
             if rel_path not in session.modified_files:
                 session.modified_files.append(rel_path)
 
-            # Invalidate prior mutation signatures for this path, then record the latest one.
+            session.context_manager.invalidate_path(rel_path)
+
             prefix = f"{rel_path}|"
             session.completed_mutations = {
                 entry for entry in session.completed_mutations if not entry.startswith(prefix)
@@ -382,6 +448,31 @@ class AgentOrchestrator:
         except KeyError:
             return RiskLevel.HIGH.value
 
+    @staticmethod
+    def _tool_rationale(call: PlannedToolCall) -> str:
+        if call.rationale and call.rationale.strip():
+            return call.rationale.strip()
+        return _DEFAULT_TOOL_RATIONALES.get(
+            call.name, f"Execute tool '{call.name}' for the current step."
+        )
+
+    def _try_cached_read(
+        self, session: AgentSession, call: PlannedToolCall
+    ) -> dict[str, Any] | None:
+        if call.name != "read_file":
+            return None
+        try:
+            tool = self.tool_registry.get("read_file")
+            validated = tool.validate_args(call.arguments)
+        except (KeyError, DevPilotError):
+            return None
+        return session.context_manager.get_cached_read(
+            path=getattr(validated, "path"),
+            start_line=getattr(validated, "start_line", 1),
+            end_line=getattr(validated, "end_line", None),
+            security_policy=self.security_policy,
+        )
+
     def _execute_tool_call(
         self,
         session: AgentSession,
@@ -391,7 +482,9 @@ class AgentOrchestrator:
         pre_approved: bool = False,
         on_update: SessionUpdateCallback | None = None,
     ) -> tuple[ToolObservation | None, dict[str, Any] | None]:
-        """Execute one tool call via duplicate guard, SecurityPolicy, and ToolRegistry."""
+        """Execute one tool call via duplicate guard, read cache, SecurityPolicy, and ToolRegistry."""
+        rationale = self._tool_rationale(call)
+
         if call.name in _MUTATING_TOOL_NAMES:
             mutation_key = self._mutation_key(call.name, call.arguments)
             if mutation_key in session.completed_mutations:
@@ -406,6 +499,7 @@ class AgentOrchestrator:
                     action=f"tool:{call.name}",
                     status="skipped_duplicate",
                     details={
+                        "rationale": rationale,
                         "arguments": call.arguments,
                         "error_code": "DUPLICATE_OPERATION_PREVENTED",
                         "message": msg,
@@ -423,6 +517,32 @@ class AgentOrchestrator:
                     None,
                 )
 
+        cached_output = self._try_cached_read(session, call)
+        if cached_output is not None:
+            self._record_log(
+                session,
+                step=step,
+                state=AgentState.EXECUTING,
+                action=f"tool:{call.name}",
+                status="cached_unchanged",
+                details={
+                    "rationale": rationale,
+                    "arguments": call.arguments,
+                    "result": cached_output,
+                    "message": cached_output.get("note"),
+                },
+                on_update=on_update,
+            )
+            return (
+                ToolObservation(
+                    tool_name=call.name,
+                    arguments=call.arguments,
+                    success=True,
+                    output=cached_output,
+                ),
+                None,
+            )
+
         approved = pre_approved
         while True:
             try:
@@ -432,7 +552,17 @@ class AgentOrchestrator:
                     security_policy=self.security_policy,
                     approved=approved,
                 )
+                if call.name == "read_file":
+                    session.context_manager.record_read(
+                        output,
+                        requested_end_line=call.arguments.get("end_line"),
+                        step=step,
+                        security_policy=self.security_policy,
+                    )
+                elif call.name == "list_files":
+                    session.context_manager.record_listing(output)
                 self._record_file_mutation(session, call, output)
+
                 self._record_log(
                     session,
                     step=step,
@@ -440,6 +570,7 @@ class AgentOrchestrator:
                     action=f"tool:{call.name}",
                     status="succeeded",
                     details={
+                        "rationale": rationale,
                         "arguments": call.arguments,
                         "result": output,
                         "result_keys": sorted(output.keys()),
@@ -465,7 +596,7 @@ class AgentOrchestrator:
                             state=AgentState.EXECUTING,
                             action=f"approval:{call.name}",
                             status="approved",
-                            details={"arguments": call.arguments},
+                            details={"rationale": rationale, "arguments": call.arguments},
                             on_update=on_update,
                         )
                         continue
@@ -486,6 +617,7 @@ class AgentOrchestrator:
                     status="awaiting_approval",
                     details={
                         "approval_id": approval_id,
+                        "rationale": rationale,
                         "arguments": call.arguments,
                         "message": exc.message,
                     },
@@ -501,6 +633,7 @@ class AgentOrchestrator:
                     action=f"tool:{call.name}",
                     status="error",
                     details={
+                        "rationale": rationale,
                         "arguments": call.arguments,
                         "error_code": exc.error_code,
                         "message": sanitized_msg,
@@ -518,18 +651,115 @@ class AgentOrchestrator:
                     None,
                 )
 
+    def _maybe_replan(
+        self,
+        session: AgentSession,
+        *,
+        planner: AgentPlanner,
+        tools_metadata: list[ToolMetadata],
+        failure_reason: str,
+        on_update: SessionUpdateCallback | None = None,
+    ) -> None:
+        """Adapt the execution plan when a structural tool or policy error invalidates assumptions."""
+        assert session.plan is not None
+        try:
+            revised = self._call_with_retry(
+                session,
+                lambda: planner.replan(
+                    objective=session.objective,
+                    previous_plan=session.plan,
+                    failure_reason=failure_reason,
+                    context_summary=session.context_manager.summarize_context(),
+                    tools=tools_metadata,
+                ),
+                action_name="replan",
+                step=session.steps_executed,
+                state=AgentState.PLANNING,
+                on_update=on_update,
+            )
+        except PlannerError:
+            return
+
+        session.plan = revised
+        self._record_log(
+            session,
+            step=session.steps_executed,
+            state=AgentState.PLANNING,
+            action="replan",
+            status="replanned",
+            details={
+                "revision": revised.revision,
+                "reason": revised.replan_reason or failure_reason,
+                "summary": revised.summary,
+                "steps": revised.steps,
+            },
+            on_update=on_update,
+        )
+        steps_text = "\n".join(f"- {s}" for s in revised.steps) or "- Inspect and adapt"
+        updated_anchor_text = (
+            f"Objective: {session.objective}\n\n"
+            f"Revised Execution Plan (Revision {revised.revision}: {revised.summary}):\n"
+            f"Reason for replan: {revised.replan_reason or failure_reason}\n"
+            f"{steps_text}\n\n"
+            "Continue executing using the available tools."
+        )
+        if session.history:
+            session.history[0] = ConversationMessage(role="user", text=updated_anchor_text)
+        else:
+            session.history.append(ConversationMessage(role="user", text=updated_anchor_text))
+
     def _process_tool_calls(
         self,
         session: AgentSession,
         calls: list[PlannedToolCall],
         *,
+        planner: AgentPlanner | None = None,
+        tools_metadata: list[ToolMetadata] | None = None,
         initial_observations: list[ToolObservation] | None = None,
         first_call_approved: bool = False,
         on_update: SessionUpdateCallback | None = None,
     ) -> bool:
         """Process a turn's tool calls. Returns True if execution may continue."""
         observations = list(initial_observations or [])
+        conflicts = session.context_manager.find_parallel_mutation_conflicts(calls)
+        replan_trigger_reason: str | None = None
+
         for idx, call in enumerate(calls):
+            if idx in conflicts:
+                conflict_msg = (
+                    f"Skipped conflicting parallel mutation '{call.name}' on '{call.arguments.get('path')}'; "
+                    "execute mutations to the same file sequentially."
+                )
+                self._record_log(
+                    session,
+                    step=session.steps_executed,
+                    state=AgentState.EXECUTING,
+                    action=f"tool:{call.name}",
+                    status="skipped_parallel_conflict",
+                    details={
+                        "arguments": call.arguments,
+                        "error_code": "PARALLEL_MUTATION_CONFLICT",
+                        "message": conflict_msg,
+                    },
+                    on_update=on_update,
+                )
+                observations.append(
+                    ToolObservation(
+                        tool_name=call.name,
+                        arguments=call.arguments,
+                        success=False,
+                        error_code="PARALLEL_MUTATION_CONFLICT",
+                        error_message=conflict_msg,
+                    )
+                )
+                session.retries_used += 1
+                if session.retries_used > session.max_retries:
+                    session.status = AgentState.FAILED
+                    session.error = conflict_msg
+                    session.stop_reason = conflict_msg
+                    return False
+                continue
+
             observation, pending = self._execute_tool_call(
                 session,
                 call,
@@ -543,6 +773,9 @@ class AgentOrchestrator:
                 session.pending_call = call
                 session.pending_remaining_calls = list(calls[idx + 1 :])
                 session.pending_observations = observations
+                session.stop_reason = (
+                    f"Paused awaiting explicit approval for high-risk tool '{call.name}'."
+                )
                 self._emit_update(session, on_update)
                 return False
 
@@ -558,6 +791,7 @@ class AgentOrchestrator:
                     )
                     session.status = AgentState.FAILED
                     session.error = err_msg
+                    session.stop_reason = err_msg
                     self._record_log(
                         session,
                         step=session.steps_executed,
@@ -569,7 +803,25 @@ class AgentOrchestrator:
                     )
                     return False
 
+                if observation.error_code in _REPLAN_ERROR_CODES:
+                    replan_trigger_reason = observation.error_message or observation.error_code
+
         session.history.append(ConversationMessage(role="tool", tool_results=observations))
+
+        if (
+            replan_trigger_reason
+            and planner is not None
+            and tools_metadata is not None
+            and session.steps_executed < session.max_steps
+        ):
+            self._maybe_replan(
+                session,
+                planner=planner,
+                tools_metadata=tools_metadata,
+                failure_reason=replan_trigger_reason,
+                on_update=on_update,
+            )
+
         return True
 
     def _verify_and_finalize(
@@ -579,7 +831,7 @@ class AgentOrchestrator:
         proposed_summary: str,
         on_update: SessionUpdateCallback | None = None,
     ) -> AgentSession:
-        """Verify workspace filesystem state before marking the run completed."""
+        """Verify workspace filesystem state and objective deliverables independently."""
         session.status = AgentState.VERIFYING
         self._record_log(
             session,
@@ -591,23 +843,50 @@ class AgentOrchestrator:
             on_update=on_update,
         )
 
-        verification = WorkspaceFileVerifier(
+        observed_paths: list[str] = []
+        observed_directories: list[str] = []
+        for entry in session.execution_log:
+            if entry.status not in {"succeeded", "cached_unchanged"}:
+                continue
+            args = entry.details.get("arguments") or {}
+            res = entry.details.get("result") or {}
+            if entry.action == "tool:read_file":
+                path_val = res.get("path") or args.get("path")
+                if isinstance(path_val, str) and path_val not in observed_paths:
+                    observed_paths.append(path_val)
+            elif entry.action == "tool:list_files":
+                dir_val = res.get("directory") or args.get("directory")
+                if isinstance(dir_val, str) and dir_val != "." and dir_val not in observed_directories:
+                    observed_directories.append(dir_val)
+                for item in res.get("entries") or []:
+                    if isinstance(item, dict) and item.get("type") == "file":
+                        p = item.get("path")
+                        if isinstance(p, str) and p not in observed_paths:
+                            observed_paths.append(p)
+
+        verification = ObjectiveVerifier(
+            objective=session.objective,
             security_policy=self.security_policy,
             expectations=session.file_expectations,
+            modified_files=session.modified_files,
+            expected_outcomes=session.plan.expected_outcomes if session.plan else [],
+            observed_paths=observed_paths,
+            observed_directories=observed_directories,
         ).verify()
         session.verification_results = [verification]
 
-        if verification.status == VerificationStatus.FAILED:
+        if verification.status != VerificationStatus.PASSED:
             session.status = AgentState.FAILED
             session.verified = False
             session.error = verification.summary
+            session.stop_reason = verification.summary
             session.final_summary = None
             self._record_log(
                 session,
                 step=session.steps_executed,
                 state=AgentState.FAILED,
                 action="verify_workspace",
-                status="failed",
+                status=verification.status.value,
                 details={
                     "summary": verification.summary,
                     "evidence": verification.evidence,
@@ -619,6 +898,7 @@ class AgentOrchestrator:
         session.status = AgentState.COMPLETED
         session.verified = True
         session.final_summary = self._sanitize_text(proposed_summary)
+        session.stop_reason = verification.summary
         self._record_log(
             session,
             step=session.steps_executed,
@@ -649,13 +929,14 @@ class AgentOrchestrator:
 
         while session.steps_executed < session.max_steps:
             session.steps_executed += 1
+            bounded_history = session.context_manager.build_bounded_history(session.history)
             try:
                 turn = self._call_with_retry(
                     session,
                     lambda: planner.next_turn(
                         objective=session.objective,
                         plan=session.plan,
-                        history=session.history,
+                        history=bounded_history,
                         tools=tools_metadata,
                     ),
                     action_name="planner_turn",
@@ -666,21 +947,55 @@ class AgentOrchestrator:
             except PlannerError as exc:
                 session.status = AgentState.FAILED
                 session.error = self._sanitize_text(exc.message)
+                session.stop_reason = session.error
                 self._emit_update(session, on_update)
                 return session
 
             assert isinstance(turn, PlannerTurn)
+            if turn.revised_plan is not None:
+                session.plan = turn.revised_plan
+                self._record_log(
+                    session,
+                    step=session.steps_executed,
+                    state=AgentState.PLANNING,
+                    action="replan",
+                    status="replanned",
+                    details={
+                        "revision": turn.revised_plan.revision,
+                        "reason": turn.revised_plan.replan_reason,
+                        "summary": turn.revised_plan.summary,
+                    },
+                    on_update=on_update,
+                )
+
+            intent_summary = turn.reasoning_summary or turn.thought
+            if intent_summary and turn.tool_calls:
+                self._record_log(
+                    session,
+                    step=session.steps_executed,
+                    state=AgentState.EXECUTING,
+                    action="step_intent",
+                    status="planned",
+                    details={"summary": intent_summary},
+                    on_update=on_update,
+                )
+
             session.history.append(
                 ConversationMessage(
                     role="model",
-                    text=turn.thought,
+                    text=intent_summary,
                     tool_calls=turn.tool_calls,
                     raw_model_content=turn.raw_model_content,
                 )
             )
 
             if turn.is_complete or not turn.tool_calls:
-                proposed = turn.final_answer or turn.thought or "Objective completed."
+                proposed = (
+                    turn.final_answer
+                    or turn.reasoning_summary
+                    or turn.thought
+                    or "Objective completed."
+                )
                 return self._verify_and_finalize(
                     session,
                     proposed_summary=proposed,
@@ -690,13 +1005,17 @@ class AgentOrchestrator:
             should_continue = self._process_tool_calls(
                 session,
                 turn.tool_calls,
+                planner=planner,
+                tools_metadata=tools_metadata,
                 on_update=on_update,
             )
             if not should_continue:
                 return session
 
+        limit_msg = f"Reached maximum agent step limit ({session.max_steps})."
         session.status = AgentState.FAILED
-        session.error = f"Reached maximum agent step limit ({session.max_steps})."
+        session.error = limit_msg
+        session.stop_reason = limit_msg
         self._record_log(
             session,
             step=session.steps_executed,
@@ -708,6 +1027,18 @@ class AgentOrchestrator:
         )
         return session
 
+    def _validate_session_workspace(self, session: AgentSession) -> None:
+        """Bind or verify a session against this orchestrator's active workspace root."""
+        active_root = str(self.security_policy.workspace_guard.workspace_root)
+        if session.workspace_root is None:
+            session.workspace_root = active_root
+        elif session.workspace_root != active_root:
+            raise DevPilotError(
+                "Run is bound to a different workspace and cannot operate in the current workspace.",
+                error_code="WORKSPACE_MISMATCH",
+                status_code=409,
+            )
+
     def run_session(
         self,
         session: AgentSession,
@@ -715,6 +1046,7 @@ class AgentOrchestrator:
         on_update: SessionUpdateCallback | None = None,
     ) -> AgentSession:
         """Execute a prepared AgentSession from PLANNING through verification."""
+        self._validate_session_workspace(session)
         planner = self._resolve_planner()
         tools_metadata = self.tool_registry.list_metadata()
 
@@ -729,11 +1061,16 @@ class AgentOrchestrator:
             on_update=on_update,
         )
 
+        workspace_context = self._gather_initial_workspace_context(session)
+
         try:
             plan = self._call_with_retry(
                 session,
-                lambda: planner.create_plan(
-                    objective=session.objective, tools=tools_metadata
+                lambda: self._invoke_create_plan(
+                    planner,
+                    objective=session.objective,
+                    tools=tools_metadata,
+                    workspace_context=workspace_context,
                 ),
                 action_name="create_plan",
                 step=0,
@@ -743,6 +1080,7 @@ class AgentOrchestrator:
         except PlannerError as exc:
             session.status = AgentState.FAILED
             session.error = self._sanitize_text(exc.message)
+            session.stop_reason = session.error
             self._emit_update(session, on_update)
             return session
 
@@ -756,17 +1094,22 @@ class AgentOrchestrator:
             details={
                 "summary": plan.summary,
                 "steps": plan.steps,
+                "missing_information": plan.missing_information,
+                "expected_outcomes": plan.expected_outcomes,
+                "revision": plan.revision,
                 "planned_steps": len(plan.steps),
             },
             on_update=on_update,
         )
 
         plan_steps_text = "\n".join(f"- {s}" for s in plan.steps) or "- Inspect and execute"
+        context_block = f"\nInitial Workspace:\n{workspace_context}\n" if workspace_context else ""
         session.history = [
             ConversationMessage(
                 role="user",
                 text=(
-                    f"Objective: {session.objective}\n\n"
+                    f"Objective: {session.objective}\n"
+                    f"{context_block}\n"
                     f"Execution Plan ({plan.summary}):\n{plan_steps_text}\n\n"
                     "Begin executing using the available tools."
                 ),
@@ -794,6 +1137,7 @@ class AgentOrchestrator:
         session = AgentSession(
             run_id=run_id or uuid4().hex,
             objective=cleaned_objective,
+            workspace_root=str(self.security_policy.workspace_guard.workspace_root),
             max_steps=self.max_steps,
             max_retries=self.max_retries,
             max_consecutive_planning_failures=self.max_consecutive_planning_failures,
@@ -810,6 +1154,7 @@ class AgentOrchestrator:
         on_update: SessionUpdateCallback | None = None,
     ) -> AgentSession:
         """Resume or halt a paused session after explicit user approval or rejection."""
+        self._validate_session_workspace(session)
         if approval_id in session.consumed_approval_ids:
             raise DevPilotError(
                 "Approval token has already been used.",
@@ -853,6 +1198,7 @@ class AgentOrchestrator:
             session.pending_observations = []
             session.status = AgentState.FAILED
             session.error = self._sanitize_text(msg)
+            session.stop_reason = session.error
             self._record_log(
                 session,
                 step=session.steps_executed,
@@ -888,6 +1234,8 @@ class AgentOrchestrator:
         should_continue = self._process_tool_calls(
             session,
             [pending_call, *remaining],
+            planner=planner,
+            tools_metadata=tools_metadata,
             initial_observations=prior_observations,
             first_call_approved=True,
             on_update=on_update,

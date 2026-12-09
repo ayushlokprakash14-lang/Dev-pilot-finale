@@ -18,10 +18,14 @@ logger = logging.getLogger("devpilot.planner")
 
 
 class ExecutionPlan(BaseModel):
-    """Structured plan created before tool execution begins."""
+    """Structured plan created before tool execution begins (or revised during recovery)."""
 
     summary: str = Field(min_length=1)
     steps: list[str] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+    expected_outcomes: list[str] = Field(default_factory=list)
+    revision: int = Field(default=1, ge=1)
+    replan_reason: str | None = None
 
 
 class PlannedToolCall(BaseModel):
@@ -29,6 +33,7 @@ class PlannedToolCall(BaseModel):
 
     name: str = Field(min_length=1)
     arguments: dict[str, Any] = Field(default_factory=dict)
+    rationale: str | None = None
 
 
 class ToolObservation(BaseModel):
@@ -56,9 +61,11 @@ class PlannerTurn(BaseModel):
     """Single reasoning step returned by a planner."""
 
     thought: str | None = None
+    reasoning_summary: str | None = None
     tool_calls: list[PlannedToolCall] = Field(default_factory=list)
     final_answer: str | None = None
     is_complete: bool = False
+    revised_plan: ExecutionPlan | None = None
     raw_model_content: Any = Field(default=None, exclude=True)
 
 
@@ -66,7 +73,13 @@ class AgentPlanner(ABC):
     """Abstract reasoning interface separating AI planning from tool execution."""
 
     @abstractmethod
-    def create_plan(self, *, objective: str, tools: list[ToolMetadata]) -> ExecutionPlan:
+    def create_plan(
+        self,
+        *,
+        objective: str,
+        tools: list[ToolMetadata],
+        workspace_context: str | None = None,
+    ) -> ExecutionPlan:
         """Analyze the objective and return a structured execution plan."""
 
     @abstractmethod
@@ -80,21 +93,53 @@ class AgentPlanner(ABC):
     ) -> PlannerTurn:
         """Decide the next tool call(s) or conclude with a final answer."""
 
+    def replan(
+        self,
+        *,
+        objective: str,
+        previous_plan: ExecutionPlan,
+        failure_reason: str,
+        context_summary: str,
+        tools: list[ToolMetadata],
+    ) -> ExecutionPlan:
+        """Adapt the execution plan when an operation produces unexpected failures."""
+        return ExecutionPlan(
+            summary=f"Revised plan after failure: {previous_plan.summary}",
+            steps=[
+                f"Investigate and adjust approach for: {failure_reason}",
+                *[s for s in previous_plan.steps[:4]],
+            ],
+            missing_information=list(previous_plan.missing_information),
+            expected_outcomes=list(previous_plan.expected_outcomes),
+            revision=previous_plan.revision + 1,
+            replan_reason=failure_reason,
+        )
+
 
 class GeminiPlanner(AgentPlanner):
     """Gemini-backed planner implemented with the official google-genai SDK."""
 
     _PLANNING_SYSTEM_PROMPT = (
         "You are DevPilot, an autonomous software engineering planner. "
-        "Given an objective and available workspace tools, produce a concise, "
-        "practical step-by-step execution plan strictly scoped to the project workspace."
+        "Break natural-language objectives into logical, dependent steps strictly scoped to the workspace. "
+        "Identify missing information that must be inspected before modifying files, "
+        "state concrete expected outcomes on disk, and avoid unnecessary steps."
+    )
+
+    _REPLAN_SYSTEM_PROMPT = (
+        "You are DevPilot, adapting an execution plan after a tool failure or unexpected workspace state. "
+        "Read the failure reason and observed workspace context carefully, avoid repeating failed or "
+        "already-completed operations, and produce a revised step-by-step plan."
     )
 
     _EXECUTION_SYSTEM_PROMPT = (
         "You are DevPilot, an autonomous software engineering agent. "
-        "Inspect the workspace before editing files, use only the provided tools, "
-        "respect workspace boundaries, recover from tool errors by reading error messages, "
-        "and provide a factual summary once the objective is complete."
+        "Follow the plan step-by-step, inspect unknown files before editing, "
+        "avoid re-reading unchanged files already present in conversation context, "
+        "never emit conflicting parallel mutations to the same file, "
+        "use only the provided tools, respect workspace and approval boundaries, "
+        "and only finish once all requested deliverables exist and match the objective. "
+        "Provide concise user-facing summaries without exposing private chain-of-thought."
     )
 
     def __init__(self, *, settings: Settings, client: Any | None = None) -> None:
@@ -193,6 +238,7 @@ class GeminiPlanner(AgentPlanner):
         parts = getattr(candidate_content, "parts", None) or []
         texts: list[str] = []
         for part in parts:
+            # Never expose private model thought parts.
             if getattr(part, "thought", False):
                 continue
             part_text = getattr(part, "text", None)
@@ -247,20 +293,13 @@ class GeminiPlanner(AgentPlanner):
                 contents.append(types.Content(role="user", parts=parts))
         return contents
 
-    def create_plan(self, *, objective: str, tools: list[ToolMetadata]) -> ExecutionPlan:
-        """Generate a structured ExecutionPlan using Gemini JSON schema output."""
-        tool_list = ", ".join(f"{t.name} ({t.risk_level.value})" for t in tools) or "none"
-        prompt = (
-            f"Objective:\n{objective}\n\n"
-            f"Available tools: {tool_list}\n"
-            "Return a concise summary and ordered list of concrete steps."
-        )
+    def _generate_plan_with_prompt(self, *, prompt: str, system_instruction: str) -> ExecutionPlan:
         try:
             response = self._client.models.generate_content(
                 model=self.model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
-                    system_instruction=self._PLANNING_SYSTEM_PROMPT,
+                    system_instruction=system_instruction,
                     response_mime_type="application/json",
                     response_schema=ExecutionPlan,
                     temperature=0.1,
@@ -295,6 +334,61 @@ class GeminiPlanner(AgentPlanner):
                 retryable=retryable,
                 error_code=error_code,
             ) from exc
+
+    def create_plan(
+        self,
+        *,
+        objective: str,
+        tools: list[ToolMetadata],
+        workspace_context: str | None = None,
+    ) -> ExecutionPlan:
+        """Generate a structured ExecutionPlan using Gemini JSON schema output."""
+        tool_list = ", ".join(f"{t.name} ({t.risk_level.value})" for t in tools) or "none"
+        context_section = (
+            f"\nInitial workspace snapshot:\n{workspace_context}\n"
+            if workspace_context
+            else ""
+        )
+        prompt = (
+            f"Objective:\n{objective}\n"
+            f"{context_section}\n"
+            f"Available tools: {tool_list}\n"
+            "Return a concise summary, ordered dependent steps, any missing_information "
+            "to check first, and expected_outcomes on disk."
+        )
+        return self._generate_plan_with_prompt(
+            prompt=prompt,
+            system_instruction=self._PLANNING_SYSTEM_PROMPT,
+        )
+
+    def replan(
+        self,
+        *,
+        objective: str,
+        previous_plan: ExecutionPlan,
+        failure_reason: str,
+        context_summary: str,
+        tools: list[ToolMetadata],
+    ) -> ExecutionPlan:
+        """Call Gemini to produce a revised ExecutionPlan after a failure."""
+        tool_list = ", ".join(f"{t.name} ({t.risk_level.value})" for t in tools) or "none"
+        prompt = (
+            f"Objective:\n{objective}\n\n"
+            f"Previous plan (revision {previous_plan.revision}): {previous_plan.summary}\n"
+            f"Previous steps: {previous_plan.steps}\n\n"
+            f"Failure reason: {failure_reason}\n\n"
+            f"Observed workspace context:\n{context_summary}\n\n"
+            f"Available tools: {tool_list}\n"
+            "Return an updated ExecutionPlan with revised steps that recover safely."
+        )
+        plan = self._generate_plan_with_prompt(
+            prompt=prompt,
+            system_instruction=self._REPLAN_SYSTEM_PROMPT,
+        )
+        plan.revision = max(plan.revision, previous_plan.revision + 1)
+        if not plan.replan_reason:
+            plan.replan_reason = failure_reason
+        return plan
 
     def next_turn(
         self,
@@ -349,12 +443,17 @@ class GeminiPlanner(AgentPlanner):
                         f"Gemini returned malformed arguments for tool '{call_name}'."
                     )
                 planned_calls.append(
-                    PlannedToolCall(name=call_name.strip(), arguments=args_dict)
+                    PlannedToolCall(
+                        name=call_name.strip(),
+                        arguments=args_dict,
+                        rationale=text_output or None,
+                    )
                 )
 
             if planned_calls:
                 return PlannerTurn(
                     thought=text_output or None,
+                    reasoning_summary=text_output or None,
                     tool_calls=planned_calls,
                     is_complete=False,
                     raw_model_content=candidate_content,
@@ -367,6 +466,7 @@ class GeminiPlanner(AgentPlanner):
 
             return PlannerTurn(
                 thought=text_output,
+                reasoning_summary=text_output,
                 final_answer=text_output,
                 is_complete=True,
                 raw_model_content=candidate_content,
