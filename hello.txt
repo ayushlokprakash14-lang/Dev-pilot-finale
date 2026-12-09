@@ -1,0 +1,1 @@
+DeskPilot is successfully connected to Gemini!

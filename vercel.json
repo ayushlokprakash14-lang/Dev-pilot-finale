@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app/main.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{tests/**,agent_challenge/**,phase6_demo/**,.venv/**,.devpilot/**,*.log}"
+    }
+  }
+}
