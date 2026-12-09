@@ -40,6 +40,9 @@ function makeElement(id) {
       if (idx >= 0) this.children.splice(idx, 1);
       this.firstChild = this.children[0] || null;
     },
+    getAttribute() { return ""; },
+    setAttribute() {},
+    focus() {},
     addEventListener(type, fn) {
       (listeners[type] = listeners[type] || []).push(fn);
     },
@@ -299,6 +302,9 @@ function makeElement(id) {
       if (idx >= 0) this.children.splice(idx, 1);
       this.firstChild = this.children[0] || null;
     },
+    getAttribute() { return ""; },
+    setAttribute() {},
+    focus() {},
     addEventListener(type, fn) {
       (listeners[type] = listeners[type] || []).push(fn);
     },
@@ -434,3 +440,255 @@ const sandbox = {
         check=False,
     )
     assert proc.returncode == 0, f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+
+def test_frontend_app_js_serverless_step_polling() -> None:
+    """Verify frontend uses POST /step and forwards X-DevPilot-Token in serverless postgres mode."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    import pytest
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("Node.js is not installed in the test environment")
+
+    app_js_path = Path(__file__).resolve().parents[1] / "frontend" / "app.js"
+    node_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(process.argv[1], "utf8");
+
+function makeNode(id) {
+  const listeners = {};
+  const classSet = new Set();
+  const node = {
+    id,
+    value: "",
+    textContent: "",
+    placeholder: "",
+    hidden: false,
+    disabled: false,
+    title: "",
+    dataset: {},
+    style: {},
+    children: [],
+    get firstChild() {
+      return this.children[0] || null;
+    },
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      return child;
+    },
+    getAttribute() { return ""; },
+    setAttribute() {},
+    focus() {},
+    addEventListener(type, fn) {
+      (listeners[type] ||= []).push(fn);
+    },
+    async dispatch(type, event = { preventDefault() {} }) {
+      for (const fn of listeners[type] || []) {
+        await fn(event);
+      }
+    },
+    classList: {
+      add: (c) => classSet.add(c),
+      remove: (c) => classSet.delete(c),
+      contains: (c) => classSet.has(c),
+    },
+    get className() {
+      return Array.from(classSet).join(" ");
+    },
+    set className(val) {
+      classSet.clear();
+      String(val || "").split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c));
+    },
+  };
+  return node;
+}
+
+const elements = {};
+const getEl = (id) => (elements[id] ||= makeNode(id));
+
+const localStore = new Map();
+const sessionStore = new Map([["devpilot_api_token", "demo-token-123"]]);
+const requests = [];
+const scheduledTimers = [];
+let stepCalls = 0;
+
+function jsonResponse(payload, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: status === 200 ? "OK" : "Error",
+    text: async () => JSON.stringify(payload),
+  };
+}
+
+const baseRun = {
+  run_id: "srv-run-1",
+  objective: "Create note.txt",
+  workspace_root: "default",
+  steps_executed: 0,
+  max_steps: 30,
+  retries_used: 0,
+  max_retries: 3,
+  planning_failures: 0,
+  max_consecutive_planning_failures: 2,
+  execution_log: [],
+  modified_files: [],
+  verified: false,
+  final_summary: "",
+  verification_results: [],
+  plan: null,
+  pending_approval: null,
+};
+
+async function fakeFetch(url, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const headers = options.headers || {};
+  requests.push({ method, url, headers });
+
+  if (url === "/health") {
+    return jsonResponse({ status: "ok" });
+  }
+  if (url === "/api/v1/system/info") {
+    return jsonResponse({
+      status: "ok",
+      app_name: "DeskPilot",
+      environment: "production",
+      workspace_root: "default",
+      max_agent_steps: 30,
+      max_retries: 3,
+      max_consecutive_planning_failures: 2,
+      storage_backend: "postgres",
+      execution_mode: "serverless",
+      storage_durable: true,
+      auth_required: true,
+      gemini_configured: true,
+      supported_tools: [],
+    });
+  }
+  if (url.startsWith("/api/v1/workspace/files")) {
+    return jsonResponse({ status: "succeeded", data: { directory: ".", entries: [] } });
+  }
+  if (url === "/api/v1/agent/runs" && method === "GET") {
+    return jsonResponse([]);
+  }
+  if (url === "/api/v1/agent/runs" && method === "POST") {
+    return jsonResponse({ ...baseRun, status: "planning", is_terminal: false }, 202);
+  }
+  if (url === "/api/v1/agent/runs/srv-run-1/step" && method === "POST") {
+    stepCalls += 1;
+    if (stepCalls === 1) {
+      return jsonResponse({
+        ...baseRun,
+        status: "executing",
+        steps_executed: 1,
+        modified_files: ["note.txt"],
+      });
+    }
+    return jsonResponse({
+      ...baseRun,
+      status: "completed",
+      steps_executed: 2,
+      modified_files: ["note.txt"],
+      verified: true,
+    });
+  }
+  throw new Error(`Unexpected fetch: ${method} ${url}`);
+}
+
+let timerSeq = 1;
+const sandbox = {
+  console,
+  Date,
+  URLSearchParams,
+  fetch: fakeFetch,
+  setTimeout: (fn, ms) => {
+    const id = timerSeq++;
+    scheduledTimers.push({ id, fn, ms, cancelled: false });
+    return id;
+  },
+  clearTimeout: (id) => {
+    const entry = scheduledTimers.find((t) => t.id === id);
+    if (entry) entry.cancelled = true;
+  },
+  document: {
+    getElementById: getEl,
+    createElement: (tag) => makeNode(tag),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  },
+  localStorage: {
+    getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+    setItem: (k, v) => localStore.set(k, String(v)),
+    removeItem: (k) => localStore.delete(k),
+  },
+  sessionStorage: {
+    getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+    setItem: (k, v) => sessionStore.set(k, String(v)),
+    removeItem: (k) => sessionStore.delete(k),
+  },
+};
+sandbox.window = sandbox;
+
+(async () => {
+  vm.runInNewContext(appCode, sandbox, { filename: "app.js" });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  getEl("objective-input").value = "Create note.txt";
+  await getEl("task-form").dispatch("submit");
+
+  for (let i = 0; i < 5 && scheduledTimers.some((t) => !t.cancelled); i++) {
+    const next = scheduledTimers.find((t) => !t.cancelled);
+    next.cancelled = true;
+    await next.fn();
+    await new Promise((r) => setImmediate(r));
+  }
+
+  console.log(JSON.stringify({
+    requests,
+    stepCalls,
+    placeholder: getEl("workspace-input").placeholder,
+    runStatus: getEl("run-status-badge").textContent,
+    errorBanner: getEl("error-banner").textContent,
+    remainingActiveTimers: scheduledTimers.filter((t) => !t.cancelled).length,
+  }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+
+    completed = subprocess.run(
+        [node_bin, "-e", node_script, str(app_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    data = json.loads(completed.stdout.strip().splitlines()[-1])
+
+    assert not data["errorBanner"], f"Frontend error banner: {data['errorBanner']}"
+    assert data["stepCalls"] == 2
+    assert "Virtual workspace ID" in data["placeholder"]
+    assert data["remainingActiveTimers"] == 0
+    step_requests = [r for r in data["requests"] if r["url"] == "/api/v1/agent/runs/srv-run-1/step"]
+    assert len(step_requests) == 2
+    assert all(r["method"] == "POST" for r in step_requests)
+    assert all(r["headers"].get("X-DevPilot-Token") == "demo-token-123" for r in data["requests"])
+    assert not any(
+        r["method"] == "GET" and r["url"] == "/api/v1/agent/runs/srv-run-1"
+        for r in data["requests"]
+    )

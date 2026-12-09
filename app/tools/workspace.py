@@ -1,25 +1,39 @@
-"""Validated workspace filesystem tools gated by SecurityPolicy and WorkspaceGuard."""
+"""Validated workspace filesystem tools delegated cleanly through WorkspaceBackend."""
 
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.models.errors import ToolExecutionError, WorkspaceBoundaryError
 from app.security.policy import RiskLevel, SecurityPolicy
-from app.tools.registry import BaseTool, ToolRegistry
-
-_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
-    {".git", ".devpilot", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules"}
+from app.storage.workspace_backend import (
+    MAX_READ_BYTES as _MAX_READ_BYTES,
+    SKIPPED_DIR_NAMES as _SKIPPED_DIR_NAMES,
+    LocalWorkspaceBackend,
+    WorkspaceBackend,
 )
-_MAX_READ_BYTES = 512 * 1024
+from app.tools.registry import BaseTool, ToolRegistry
 
 
 class WorkspaceTool(BaseTool):
-    """Base class for tools operating inside a WorkspaceGuard boundary."""
+    """Base class for tools operating through a WorkspaceBackend and SecurityPolicy."""
 
-    def __init__(self, security_policy: SecurityPolicy) -> None:
+    def __init__(
+        self,
+        security_policy: SecurityPolicy,
+        *,
+        workspace_backend: WorkspaceBackend | None = None,
+    ) -> None:
         self.security_policy = security_policy
+        self.workspace_backend = workspace_backend
+
+    def _resolve_backend(self, security_policy: SecurityPolicy) -> WorkspaceBackend:
+        if (
+            self.workspace_backend is not None
+            and security_policy is self.security_policy
+        ):
+            return self.workspace_backend
+        return LocalWorkspaceBackend(security_policy)
 
     def execute(self, args: BaseModel) -> dict[str, Any]:
         """Execute with the instance's configured SecurityPolicy."""
@@ -33,7 +47,7 @@ class WorkspaceTool(BaseTool):
 
     @staticmethod
     def _resolve_path(candidate: str, policy: SecurityPolicy) -> Path:
-        """Resolve and authorize a workspace path through SecurityPolicy."""
+        """Resolve and authorize a local workspace path through SecurityPolicy."""
         return policy.validate_workspace_path(candidate)
 
 
@@ -62,62 +76,12 @@ class ListFilesTool(WorkspaceTool):
         self, args: BaseModel, security_policy: SecurityPolicy
     ) -> dict[str, Any]:
         validated = ListFilesInput.model_validate(args)
-        target_dir = self._resolve_path(validated.directory, security_policy)
-
-        if not target_dir.exists():
-            raise ToolExecutionError(
-                f"Directory does not exist: {validated.directory}",
-                details={"directory": validated.directory},
-            )
-        if not target_dir.is_dir():
-            raise ToolExecutionError(
-                f"Path is not a directory: {validated.directory}",
-                details={"directory": validated.directory},
-            )
-
-        entries: list[dict[str, Any]] = []
-        truncated = False
-
-        def walk(current_dir: Path) -> None:
-            nonlocal truncated
-            if truncated:
-                return
-            for item in sorted(current_dir.iterdir(), key=lambda p: p.name.lower()):
-                if len(entries) >= validated.max_entries:
-                    truncated = True
-                    return
-                if item.name in _SKIPPED_DIR_NAMES and item.is_dir():
-                    continue
-                try:
-                    resolved_item = security_policy.workspace_guard.resolve_path(item)
-                except WorkspaceBoundaryError:
-                    # Skip symlinks pointing outside the workspace boundary.
-                    continue
-                if security_policy.is_protected_path(resolved_item):
-                    continue
-                if item.is_symlink() and not resolved_item.exists():
-                    # Ignore broken symlinks safely rather than failing directory listing.
-                    continue
-
-                is_dir = resolved_item.is_dir()
-                rel_path = security_policy.workspace_guard.relative_posix(resolved_item)
-                entries.append(
-                    {
-                        "path": rel_path,
-                        "type": "dir" if is_dir else "file",
-                        "size_bytes": None if is_dir else resolved_item.stat().st_size,
-                    }
-                )
-                if is_dir and validated.recursive and not item.is_symlink():
-                    walk(resolved_item)
-
-        walk(target_dir)
-        return {
-            "directory": security_policy.workspace_guard.relative_posix(target_dir),
-            "entries": entries,
-            "total_returned": len(entries),
-            "truncated": truncated,
-        }
+        backend = self._resolve_backend(security_policy)
+        return backend.list_files(
+            validated.directory,
+            recursive=validated.recursive,
+            max_entries=validated.max_entries,
+        )
 
 
 class ReadFileInput(BaseModel):
@@ -147,45 +111,12 @@ class ReadFileTool(WorkspaceTool):
         self, args: BaseModel, security_policy: SecurityPolicy
     ) -> dict[str, Any]:
         validated = ReadFileInput.model_validate(args)
-        target = self._resolve_path(validated.path, security_policy)
-
-        if not target.exists():
-            raise ToolExecutionError(
-                f"File does not exist: {validated.path}",
-                details={"path": validated.path},
-            )
-        if not target.is_file():
-            raise ToolExecutionError(
-                f"Path is not a regular file: {validated.path}",
-                details={"path": validated.path},
-            )
-        if target.stat().st_size > _MAX_READ_BYTES:
-            raise ToolExecutionError(
-                f"File exceeds maximum readable size ({_MAX_READ_BYTES} bytes).",
-                details={"path": validated.path},
-            )
-
-        try:
-            raw_text = target.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            raise ToolExecutionError(
-                f"File is not valid UTF-8 text: {validated.path}",
-                details={"path": validated.path},
-            ) from exc
-
-        lines = raw_text.splitlines()
-        total_lines = len(lines)
-        start_idx = validated.start_line - 1
-        end_idx = validated.end_line if validated.end_line is not None else total_lines
-        selected_lines = lines[start_idx:end_idx]
-
-        return {
-            "path": security_policy.workspace_guard.relative_posix(target),
-            "start_line": validated.start_line,
-            "end_line": min(end_idx, total_lines),
-            "total_lines": total_lines,
-            "content": "\n".join(selected_lines),
-        }
+        backend = self._resolve_backend(security_policy)
+        return backend.read_file(
+            validated.path,
+            start_line=validated.start_line,
+            end_line=validated.end_line,
+        )
 
 
 class CreateFileInput(BaseModel):
@@ -211,30 +142,12 @@ class CreateFileTool(WorkspaceTool):
         self, args: BaseModel, security_policy: SecurityPolicy
     ) -> dict[str, Any]:
         validated = CreateFileInput.model_validate(args)
-        target = self._resolve_path(validated.path, security_policy)
-
-        existed = target.exists()
-        if existed:
-            if target.is_dir():
-                raise ToolExecutionError(
-                    f"Target path is a directory: {validated.path}",
-                    details={"path": validated.path},
-                )
-            if not validated.overwrite:
-                raise ToolExecutionError(
-                    f"File already exists: {validated.path}. Use edit_file or set overwrite=true.",
-                    details={"path": validated.path},
-                )
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(validated.content, encoding="utf-8", newline="\n")
-
-        return {
-            "path": security_policy.workspace_guard.relative_posix(target),
-            "bytes_written": len(validated.content.encode("utf-8")),
-            "created": not existed,
-            "overwritten": existed,
-        }
+        backend = self._resolve_backend(security_policy)
+        return backend.create_file(
+            validated.path,
+            content=validated.content,
+            overwrite=validated.overwrite,
+        )
 
 
 class EditFileInput(BaseModel):
@@ -261,53 +174,13 @@ class EditFileTool(WorkspaceTool):
         self, args: BaseModel, security_policy: SecurityPolicy
     ) -> dict[str, Any]:
         validated = EditFileInput.model_validate(args)
-        target_path = self._resolve_path(validated.path, security_policy)
-
-        if not target_path.exists():
-            raise ToolExecutionError(
-                f"File does not exist: {validated.path}",
-                details={"path": validated.path},
-            )
-        if not target_path.is_file():
-            raise ToolExecutionError(
-                f"Path is not a regular file: {validated.path}",
-                details={"path": validated.path},
-            )
-
-        try:
-            original = target_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            raise ToolExecutionError(
-                f"File is not valid UTF-8 text: {validated.path}",
-                details={"path": validated.path},
-            ) from exc
-
-        match_count = original.count(validated.target)
-        if match_count == 0:
-            raise ToolExecutionError(
-                f"Target snippet not found in file: {validated.path}",
-                details={"path": validated.path},
-            )
-        if match_count > 1 and not validated.replace_all:
-            raise ToolExecutionError(
-                f"Target snippet matched {match_count} times in {validated.path}; "
-                "provide more surrounding context or set replace_all=true.",
-                details={"path": validated.path, "matches": match_count},
-            )
-
-        if validated.replace_all:
-            updated = original.replace(validated.target, validated.replacement)
-            replacements = match_count
-        else:
-            updated = original.replace(validated.target, validated.replacement, 1)
-            replacements = 1
-
-        target_path.write_text(updated, encoding="utf-8", newline="\n")
-
-        return {
-            "path": security_policy.workspace_guard.relative_posix(target_path),
-            "replacements": replacements,
-        }
+        backend = self._resolve_backend(security_policy)
+        return backend.edit_file(
+            validated.path,
+            target=validated.target,
+            replacement=validated.replacement,
+            replace_all=validated.replace_all,
+        )
 
 
 class DeleteFileInput(BaseModel):
@@ -331,25 +204,15 @@ class DeleteFileTool(WorkspaceTool):
         self, args: BaseModel, security_policy: SecurityPolicy
     ) -> dict[str, Any]:
         validated = DeleteFileInput.model_validate(args)
-        target_path = self._resolve_path(validated.path, security_policy)
-
-        if not target_path.exists():
-            raise ToolExecutionError(
-                f"File does not exist: {validated.path}",
-                details={"path": validated.path},
-            )
-        if not target_path.is_file():
-            raise ToolExecutionError(
-                f"Path is not a regular file: {validated.path}",
-                details={"path": validated.path},
-            )
-
-        rel_path = security_policy.workspace_guard.relative_posix(target_path)
-        target_path.unlink()
-        return {"path": rel_path, "deleted": True}
+        backend = self._resolve_backend(security_policy)
+        return backend.delete_file(validated.path)
 
 
-def create_default_tool_registry(security_policy: SecurityPolicy) -> ToolRegistry:
+def create_default_tool_registry(
+    security_policy: SecurityPolicy,
+    *,
+    workspace_backend: WorkspaceBackend | None = None,
+) -> ToolRegistry:
     """Create a ToolRegistry populated with standard workspace tools."""
     registry = ToolRegistry(security_policy=security_policy)
     for tool_cls in (
@@ -359,5 +222,7 @@ def create_default_tool_registry(security_policy: SecurityPolicy) -> ToolRegistr
         EditFileTool,
         DeleteFileTool,
     ):
-        registry.register(tool_cls(security_policy))
+        registry.register(
+            tool_cls(security_policy, workspace_backend=workspace_backend)
+        )
     return registry

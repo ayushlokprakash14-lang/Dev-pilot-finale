@@ -1,17 +1,16 @@
-"""Thread-safe run session manager backed by SQLite persistence."""
+"""Thread-safe and serverless-capable run session manager backed by SQLite or Postgres."""
 
 import threading
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from app.agent.llm import AgentPlanner
 from app.agent.orchestrator import AgentOrchestrator, AgentRunResult, AgentSession, AgentState
-from app.agent.store import SQLiteRunStore
 from app.config import Settings
 from app.models.errors import ConfigurationError, DevPilotError
 from app.security import SecurityPolicy, WorkspaceGuard
+from app.storage.workspace_backend import LocalWorkspaceBackend, WorkspaceBackend
 from app.tools import create_default_tool_registry
-
 
 _BLOCKING_RUN_STATES: frozenset[AgentState] = frozenset(
     {
@@ -25,17 +24,27 @@ _BLOCKING_RUN_STATES: frozenset[AgentState] = frozenset(
 
 
 class RunManager:
-    """Manages active, persisted, and resumable DevPilot runs."""
+    """Manages active, persisted, resumable, and step-driven DevPilot runs."""
 
-    def __init__(self, run_store: SQLiteRunStore | None = None) -> None:
+    def __init__(
+        self,
+        run_store: Any | None = None,
+        *,
+        execution_mode: Literal["local", "serverless"] = "local",
+    ) -> None:
         self._lock = threading.Lock()
         self._store = run_store
+        self.execution_mode = execution_mode
         self._sessions: dict[str, AgentSession] = {}
         self._snapshots: dict[str, AgentRunResult] = {}
         self._orchestrators: dict[str, AgentOrchestrator] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._resuming: set[str] = set()
-        if self._store is not None:
+        if (
+            self._store is not None
+            and self.execution_mode == "local"
+            and hasattr(self._store, "mark_active_runs_interrupted")
+        ):
             self._store.mark_active_runs_interrupted()
 
     @staticmethod
@@ -43,25 +52,33 @@ class RunManager:
         settings: Settings,
         *,
         planner_factory: object | None = None,
+        workspace_backend: WorkspaceBackend | None = None,
     ) -> AgentOrchestrator:
-        guard = WorkspaceGuard(settings.workspace_root)
-        policy = SecurityPolicy(
-            workspace_guard=guard,
-            require_approval_for_risky_ops=settings.require_approval_for_risky_ops,
-        )
-        registry = create_default_tool_registry(policy)
+        if workspace_backend is not None:
+            policy = workspace_backend.security_policy
+            backend = workspace_backend
+        else:
+            guard = WorkspaceGuard(settings.workspace_root)
+            policy = SecurityPolicy(
+                workspace_guard=guard,
+                require_approval_for_risky_ops=settings.require_approval_for_risky_ops,
+            )
+            backend = LocalWorkspaceBackend(policy)
+
+        registry = create_default_tool_registry(policy, workspace_backend=backend)
         planner: AgentPlanner | None = (
             planner_factory(settings) if callable(planner_factory) else None
         )
         if planner is None and not settings.is_gemini_configured:
             raise ConfigurationError(
-                "Gemini API key is not configured. Set DEVPILOT_GEMINI_API_KEY in .env."
+                "Gemini API key is not configured. Set DEVPILOT_GEMINI_API_KEY in environment variables."
             )
         return AgentOrchestrator(
             settings=settings,
             tool_registry=registry,
             security_policy=policy,
             planner=planner,
+            workspace_backend=backend,
         )
 
     def _persist_session(
@@ -90,15 +107,20 @@ class RunManager:
         *,
         settings: Settings,
         planner_factory: object | None = None,
+        workspace_backend: WorkspaceBackend | None = None,
     ) -> AgentRunResult:
-        """Validate configuration, persist initial run session, and execute asynchronously."""
+        """Validate configuration, persist initial run session, and start or queue execution."""
         cleaned = objective.strip()
-        orchestrator = self._build_orchestrator(settings, planner_factory=planner_factory)
+        orchestrator = self._build_orchestrator(
+            settings,
+            planner_factory=planner_factory,
+            workspace_backend=workspace_backend,
+        )
         run_id = uuid4().hex
         session = AgentSession(
             run_id=run_id,
             objective=cleaned,
-            workspace_root=str(orchestrator.security_policy.workspace_guard.workspace_root),
+            workspace_root=orchestrator.workspace_backend.workspace_label,
             status=AgentState.PENDING,
             max_steps=orchestrator.max_steps,
             max_retries=orchestrator.max_retries,
@@ -111,6 +133,10 @@ class RunManager:
             self._snapshots[run_id] = initial_snapshot
             self._orchestrators[run_id] = orchestrator
         self._persist_session(session, orchestrator)
+
+        if self.execution_mode == "serverless":
+            # In stateless serverless mode, /api/v1/agent/runs/{run_id}/step advances runs durably.
+            return initial_snapshot
 
         def _worker() -> None:
             try:
@@ -139,8 +165,81 @@ class RunManager:
         thread.start()
         return initial_snapshot
 
+    def step_run(
+        self,
+        run_id: str,
+        *,
+        settings: Settings,
+        planner_factory: object | None = None,
+        workspace_backend: WorkspaceBackend | None = None,
+    ) -> AgentRunResult:
+        """Advance a serverless run by one durable checkpointed step under a short lease."""
+        if self.execution_mode != "serverless":
+            return self.get_run(run_id)
+
+        # Ensure run exists (returns 404 RUN_NOT_FOUND cleanly if missing)
+        current_snap = self.get_run(run_id)
+        if current_snap.status not in {
+            AgentState.PENDING,
+            AgentState.PLANNING,
+            AgentState.EXECUTING,
+        }:
+            return current_snap
+
+        orchestrator = self._build_orchestrator(
+            settings,
+            planner_factory=planner_factory,
+            workspace_backend=workspace_backend,
+        )
+
+        lease_owner = f"worker-{uuid4().hex}"
+        if self._store is not None and hasattr(self._store, "acquire_run_lease"):
+            acquired = self._store.acquire_run_lease(
+                run_id, owner=lease_owner, lease_seconds=90
+            )
+            if not acquired:
+                return self.get_run(run_id)
+
+        try:
+            session = (
+                self._store.get_session(run_id)
+                if self._store is not None
+                else self._sessions.get(run_id)
+            )
+            if session is None:
+                raise DevPilotError(
+                    f"Run '{run_id}' was not found.",
+                    error_code="RUN_NOT_FOUND",
+                    status_code=404,
+                )
+
+            try:
+                updated = orchestrator.step_session(session)
+            except DevPilotError:
+                raise
+            except Exception as exc:
+                session.status = AgentState.FAILED
+                session.error = orchestrator._sanitize_text(str(exc))
+                session.stop_reason = session.error
+                updated = session
+
+            self._persist_session(updated, orchestrator)
+            snap = updated.to_result()
+            with self._lock:
+                self._sessions[run_id] = updated
+                self._snapshots[run_id] = snap
+            return snap
+        finally:
+            if self._store is not None and hasattr(self._store, "release_run_lease"):
+                self._store.release_run_lease(run_id, owner=lease_owner)
+
     def get_run(self, run_id: str) -> AgentRunResult:
-        """Return the latest snapshot for a run ID (from memory or SQLite store)."""
+        """Return the latest snapshot for a run ID (from persistent store or memory)."""
+        if self.execution_mode == "serverless" and self._store is not None:
+            persisted = self._store.get_snapshot(run_id)
+            if persisted is not None:
+                return persisted
+
         with self._lock:
             snapshot = self._snapshots.get(run_id)
             if snapshot is not None:
@@ -164,9 +263,11 @@ class RunManager:
             for item in self._store.list_snapshots(limit=limit):
                 if item.run_id:
                     merged[item.run_id] = item
-        with self._lock:
-            for run_id, snap in self._snapshots.items():
-                merged[run_id] = snap.model_copy(deep=True)
+
+        if self.execution_mode != "serverless" or self._store is None:
+            with self._lock:
+                for run_id, snap in self._snapshots.items():
+                    merged[run_id] = snap.model_copy(deep=True)
 
         snapshots = list(merged.values())
         snapshots.sort(
@@ -176,20 +277,21 @@ class RunManager:
         return snapshots[:limit]
 
     def active_blocking_runs_count(self) -> int:
-        """Count active or awaiting-approval runs across live memory and SQLite store."""
+        """Count active or awaiting-approval runs across live memory and persistent store."""
         blocking_ids: set[str] = set()
         if self._store is not None:
             blocking_ids.update(self._store.list_blocking_run_ids())
-        with self._lock:
-            for run_id, sess in self._sessions.items():
-                snap = self._snapshots.get(run_id)
-                status = snap.status if snap is not None else sess.status
-                if status in _BLOCKING_RUN_STATES or run_id in self._resuming:
+        if self.execution_mode != "serverless":
+            with self._lock:
+                for run_id, sess in self._sessions.items():
+                    snap = self._snapshots.get(run_id)
+                    status = snap.status if snap is not None else sess.status
+                    if status in _BLOCKING_RUN_STATES or run_id in self._resuming:
+                        blocking_ids.add(run_id)
+                    else:
+                        blocking_ids.discard(run_id)
+                for run_id in self._resuming:
                     blocking_ids.add(run_id)
-                else:
-                    blocking_ids.discard(run_id)
-            for run_id in self._resuming:
-                blocking_ids.add(run_id)
         return len(blocking_ids)
 
     def submit_approval(
@@ -201,13 +303,15 @@ class RunManager:
         reason: str | None = None,
         settings: Settings | None = None,
         planner_factory: object | None = None,
+        workspace_backend: WorkspaceBackend | None = None,
     ) -> AgentRunResult:
         """Approve or reject a pending high-risk operation and resume safely."""
         with self._lock:
-            session = self._sessions.get(run_id)
-            orchestrator = self._orchestrators.get(run_id)
+            session = None if self.execution_mode == "serverless" else self._sessions.get(run_id)
+            orchestrator = (
+                None if self.execution_mode == "serverless" else self._orchestrators.get(run_id)
+            )
 
-            # Rehydrate paused AWAITING_APPROVAL run from persistent storage after restart
             if session is None and self._store is not None:
                 session = self._store.get_session(run_id)
                 if session is not None:
@@ -220,10 +324,15 @@ class RunManager:
                     status_code=404,
                 )
 
+            expected_ws = (
+                workspace_backend.workspace_label
+                if workspace_backend is not None
+                else (str(settings.workspace_root.resolve()) if settings is not None else None)
+            )
             if (
-                settings is not None
+                expected_ws is not None
                 and session.workspace_root is not None
-                and session.workspace_root != str(settings.workspace_root.resolve())
+                and session.workspace_root != expected_ws
             ):
                 raise DevPilotError(
                     "Run belongs to a different workspace and cannot operate in the active workspace.",
@@ -239,7 +348,9 @@ class RunManager:
                         status_code=500,
                     )
                 orchestrator = self._build_orchestrator(
-                    settings, planner_factory=planner_factory
+                    settings,
+                    planner_factory=planner_factory,
+                    workspace_backend=workspace_backend,
                 )
                 self._orchestrators[run_id] = orchestrator
 
@@ -282,6 +393,22 @@ class RunManager:
                     approval_id=approval_id,
                     decision="reject",
                     reason=reason,
+                )
+                self._sessions[run_id] = updated
+                snap = updated.to_result()
+                self._snapshots[run_id] = snap
+                self._persist_session(updated, orchestrator)
+                return snap
+
+            if self.execution_mode == "serverless":
+                # Execute ONLY the approved call + remaining calls in that turn durably;
+                # subsequent turns continue via /api/v1/agent/runs/{run_id}/step.
+                updated = orchestrator.resume_session(
+                    session,
+                    approval_id=approval_id,
+                    decision="approve",
+                    reason=reason,
+                    continue_loop=False,
                 )
                 self._sessions[run_id] = updated
                 snap = updated.to_result()

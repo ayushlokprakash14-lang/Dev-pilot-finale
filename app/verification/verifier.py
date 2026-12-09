@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.models.errors import DevPilotError
 from app.security.policy import SecurityPolicy
+from app.storage.workspace_backend import LocalWorkspaceBackend, WorkspaceBackend
 
 
 class VerificationStatus(StrEnum):
@@ -59,34 +60,41 @@ class BaseVerifier(ABC):
 
 
 class WorkspaceFileVerifier(BaseVerifier):
-    """Verify actual workspace filesystem state against executed file operations."""
+    """Verify actual workspace state against executed file operations."""
 
     def __init__(
         self,
         *,
         security_policy: SecurityPolicy,
         expectations: list[FileExpectation] | None = None,
+        workspace_backend: WorkspaceBackend | None = None,
     ) -> None:
         self.security_policy = security_policy
         self.expectations = expectations or []
+        self.workspace_backend = workspace_backend or LocalWorkspaceBackend(security_policy)
 
     def verify(self) -> VerificationResult:
-        """Inspect actual files on disk inside WorkspaceGuard and verify expectations."""
-        root = self.security_policy.workspace_guard.workspace_root
-        if not root.exists() or not root.is_dir():
+        """Inspect actual files inside WorkspaceBackend/Guard and verify expectations."""
+        if not self.workspace_backend.is_root_valid():
+            label = self.security_policy.workspace_guard.workspace_label
+            display_name = PurePosixPath(label.replace("\\", "/")).name or "workspace"
             return VerificationResult(
                 check_name="workspace_file_verification",
                 status=VerificationStatus.FAILED,
                 summary="Configured workspace root does not exist or is not a directory.",
-                evidence=[f"Missing workspace root: {root.name or 'workspace'}"],
+                evidence=[f"Missing workspace root: {display_name}"],
             )
 
         if not self.expectations:
+            display_name = (
+                PurePosixPath(self.workspace_backend.workspace_label.replace("\\", "/")).name
+                or "workspace"
+            )
             return VerificationResult(
                 check_name="workspace_file_verification",
                 status=VerificationStatus.PASSED,
                 summary="Verified workspace root is accessible; no file mutations were requested.",
-                evidence=[f"Workspace root verified: {root.name}"],
+                evidence=[f"Workspace root verified: {display_name}"],
             )
 
         # Collapse multiple edits to the same path while tracking all assertions in order.
@@ -109,29 +117,31 @@ class WorkspaceFileVerifier(BaseVerifier):
 
         for rel_path, latest in latest_action_by_path.items():
             try:
-                resolved = self.security_policy.validate_workspace_path(rel_path)
+                canonical_rel = self.security_policy.validate_virtual_path(rel_path)
             except DevPilotError as exc:
                 failures.append(f"{rel_path}: security validation failed ({exc.message})")
                 continue
 
+            stat = self.workspace_backend.stat_path(canonical_rel)
             if latest.action == "delete_file":
-                if resolved.exists():
+                if stat.exists:
                     failures.append(f"{rel_path}: expected file to be deleted, but it still exists.")
                 else:
                     evidence.append(f"{rel_path}: confirmed deleted from workspace.")
                 continue
 
-            if not resolved.exists() or not resolved.is_file():
+            if not stat.exists or not stat.is_file:
                 failures.append(f"{rel_path}: expected file is missing on disk.")
                 continue
 
             try:
-                content = resolved.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
+                content, size_bytes, actual_sha256 = self.workspace_backend.read_verified_file(
+                    canonical_rel
+                )
+            except (OSError, UnicodeDecodeError, FileNotFoundError) as exc:
                 failures.append(f"{rel_path}: unable to read UTF-8 file ({exc}).")
                 continue
 
-            size_bytes = resolved.stat().st_size
             if latest.expected_min_bytes is not None and size_bytes < latest.expected_min_bytes:
                 failures.append(
                     f"{rel_path}: expected at least {latest.expected_min_bytes} bytes, found {size_bytes}."
@@ -139,7 +149,6 @@ class WorkspaceFileVerifier(BaseVerifier):
                 continue
 
             if latest.expected_sha256 is not None:
-                actual_sha256 = hashlib.sha256(resolved.read_bytes()).hexdigest()
                 if actual_sha256 != latest.expected_sha256:
                     failures.append(
                         f"{rel_path}: file content on disk does not match created content."
@@ -378,9 +387,11 @@ class ObjectiveVerifier(BaseVerifier):
         expected_outcomes: list[str] | None = None,
         observed_paths: list[str] | None = None,
         observed_directories: list[str] | None = None,
+        workspace_backend: WorkspaceBackend | None = None,
     ) -> None:
         self.objective = objective
         self.security_policy = security_policy
+        self.workspace_backend = workspace_backend or LocalWorkspaceBackend(security_policy)
         self.expectations = expectations or []
         self.modified_files = {_normalize_rel_token(p) for p in (modified_files or [])}
         self.expected_outcomes = expected_outcomes or []
@@ -405,7 +416,6 @@ class ObjectiveVerifier(BaseVerifier):
         known_qualified: list[str] | None = None,
     ) -> list[tuple[int, str]]:
         """Extract ordered (offset, directory) hints without mistaking adjectives for folders."""
-        root = self.security_policy.workspace_guard.workspace_root
         qualified_prefixes = {
             PurePosixPath(p).parent.as_posix() for p in (known_qualified or []) if "/" in p
         }
@@ -437,10 +447,7 @@ class ObjectiveVerifier(BaseVerifier):
             has_slash = "/" in candidate
             is_existing_dir = False
             if not candidate.startswith("..") and not candidate.startswith("/"):
-                try:
-                    is_existing_dir = (root / candidate).is_dir()
-                except OSError:
-                    is_existing_dir = False
+                is_existing_dir = self.workspace_backend.dir_exists(candidate)
             is_known = is_existing_dir or candidate in qualified_prefixes
 
             if explicit_name:
@@ -660,10 +667,11 @@ class ObjectiveVerifier(BaseVerifier):
         return resolved_targets
 
     def verify(self) -> VerificationResult:
-        """Verify both disk mutations and whether objective deliverables were achieved."""
+        """Verify both disk/storage mutations and whether objective deliverables were achieved."""
         disk_result = WorkspaceFileVerifier(
             security_policy=self.security_policy,
             expectations=self.expectations,
+            workspace_backend=self.workspace_backend,
         ).verify()
 
         if disk_result.status == VerificationStatus.FAILED:
@@ -693,8 +701,7 @@ class ObjectiveVerifier(BaseVerifier):
 
         for rel_path in target_paths:
             try:
-                resolved = self.security_policy.validate_workspace_path(rel_path)
-                canonical_rel = self.security_policy.workspace_guard.relative_posix(resolved)
+                canonical_rel = self.security_policy.validate_virtual_path(rel_path)
             except DevPilotError as exc:
                 missing_or_incomplete.append(
                     f"{rel_path}: security boundary check failed ({exc.message})"
@@ -705,9 +712,10 @@ class ObjectiveVerifier(BaseVerifier):
                 _normalize_rel_token(exp.path) == canonical_rel and exp.action == "delete_file"
                 for exp in self.expectations
             )
+            stat = self.workspace_backend.stat_path(canonical_rel)
 
             if wants_delete_only:
-                if resolved.exists():
+                if stat.exists:
                     missing_or_incomplete.append(
                         f"{canonical_rel}: objective requested deletion, but file still exists on disk."
                     )
@@ -718,7 +726,7 @@ class ObjectiveVerifier(BaseVerifier):
                 continue
 
             if wants_create_or_edit and not deleted_by_agent:
-                if not resolved.exists():
+                if not stat.exists:
                     missing_or_incomplete.append(
                         f"{canonical_rel}: requested deliverable does not exist on disk."
                     )
@@ -731,13 +739,12 @@ class ObjectiveVerifier(BaseVerifier):
                 continue
 
             if wants_read_verify and not deleted_by_agent:
-                if not resolved.exists() or not resolved.is_file():
+                if not stat.exists or not stat.is_file:
                     missing_or_incomplete.append(
                         f"{canonical_rel}: expected file does not exist on disk."
                     )
                 else:
-                    size_bytes = resolved.stat().st_size
-                    verified_line = f"{canonical_rel}: verified on disk ({size_bytes} bytes)."
+                    verified_line = f"{canonical_rel}: verified on disk ({stat.size_bytes} bytes)."
                     if verified_line not in evidence:
                         verified_read_targets.append(verified_line)
 

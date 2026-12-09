@@ -74,6 +74,10 @@ class SystemInfoResponse(BaseModel):
     max_retries: int
     max_consecutive_planning_failures: int
     require_approval_for_risky_ops: bool
+    storage_backend: str = "local"
+    execution_mode: str = "local"
+    storage_durable: bool = True
+    auth_required: bool = False
     tools: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -105,4 +109,5 @@ class WorkspaceResponse(BaseModel):
     persisted: bool = True
     can_switch: bool = True
     active_runs_count: int = 0
+    storage_backend: str = "local"
     message: str | None = None

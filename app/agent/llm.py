@@ -145,18 +145,16 @@ class GeminiPlanner(AgentPlanner):
     def __init__(self, *, settings: Settings, client: Any | None = None) -> None:
         self.settings = settings
         self.model = settings.gemini_model
-        self._secret_tuple: tuple[str, ...] = (
-            (settings.gemini_api_key.get_secret_value(),)
-            if settings.is_gemini_configured and settings.gemini_api_key
-            else ()
-        )
+        self._secret_tuple = settings.secret_values
         if client is not None:
             self._client = client
         else:
             if not settings.is_gemini_configured or settings.gemini_api_key is None:
                 raise ConfigurationError("Gemini API key is not configured.")
+            timeout_ms = int(settings.gemini_timeout_seconds * 1000)
             self._client = genai.Client(
-                api_key=settings.gemini_api_key.get_secret_value()
+                api_key=settings.gemini_api_key.get_secret_value(),
+                http_options=types.HttpOptions(timeout=timeout_ms),
             )
 
     def _sanitize_error(self, exc: Exception) -> str:

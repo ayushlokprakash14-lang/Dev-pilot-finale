@@ -7,15 +7,17 @@ from pydantic import BaseModel, Field
 from app.agent.llm import ConversationMessage, PlannedToolCall, ToolObservation
 from app.models.errors import DevPilotError
 from app.security.policy import SecurityPolicy
+from app.storage.workspace_backend import LocalWorkspaceBackend, WorkspaceBackend
 
 
 class CachedFileRead(BaseModel):
-    """Snapshot of a file slice read from the workspace with disk stat metadata."""
+    """Snapshot of a file slice read from the workspace with revision metadata."""
 
     path: str
     start_line: int
     end_line: int
-    mtime_ns: int
+    mtime_ns: int = 0
+    revision_token: str | None = None
     size_bytes: int
     total_lines: int
     content: str
@@ -44,11 +46,12 @@ class ContextManager(BaseModel):
         start_line: int = 1,
         end_line: int | None = None,
         security_policy: SecurityPolicy,
+        workspace_backend: WorkspaceBackend | None = None,
     ) -> dict[str, Any] | None:
-        """Return cached read_file output only if the file on disk is completely unchanged."""
+        """Return cached read_file output only if the file in workspace storage is unchanged."""
+        backend = workspace_backend or LocalWorkspaceBackend(security_policy)
         try:
-            resolved = security_policy.validate_workspace_path(path)
-            rel_path = security_policy.workspace_guard.relative_posix(resolved)
+            rel_path = security_policy.validate_virtual_path(path)
         except DevPilotError:
             return None
 
@@ -60,12 +63,17 @@ class ContextManager(BaseModel):
         if cached is None:
             return None
 
-        if not resolved.exists() or not resolved.is_file():
+        stat = backend.stat_path(rel_path)
+        if not stat.exists or not stat.is_file:
             self.invalidate_path(rel_path)
             return None
 
-        stat = resolved.stat()
-        if stat.st_mtime_ns != cached.mtime_ns or stat.st_size != cached.size_bytes:
+        current_rev = stat.revision_token
+        if cached.revision_token is not None and current_rev is not None:
+            if current_rev != cached.revision_token or stat.size_bytes != cached.size_bytes:
+                self.invalidate_path(rel_path)
+                return None
+        elif stat.size_bytes != cached.size_bytes:
             self.invalidate_path(rel_path)
             return None
 
@@ -86,33 +94,44 @@ class ContextManager(BaseModel):
         requested_end_line: int | None,
         step: int,
         security_policy: SecurityPolicy,
+        workspace_backend: WorkspaceBackend | None = None,
     ) -> None:
-        """Store a verified file read along with disk mtime/size metadata."""
+        """Store a verified file read along with storage revision/size metadata."""
         rel_path = output.get("path")
         content = output.get("content")
         if not isinstance(rel_path, str) or not isinstance(content, str):
             return
+        backend = workspace_backend or LocalWorkspaceBackend(security_policy)
         try:
-            resolved = security_policy.validate_workspace_path(rel_path)
-            stat = resolved.stat()
+            normalized_rel = security_policy.validate_virtual_path(rel_path)
+            stat = backend.stat_path(normalized_rel)
         except (DevPilotError, OSError):
+            return
+        if not stat.exists or not stat.is_file:
             return
 
         start_line = int(output.get("start_line", 1))
         end_line = int(output.get("end_line", 0))
         total_lines = int(output.get("total_lines", 0))
-        key = self._read_key(rel_path, start_line, requested_end_line)
+        key = self._read_key(normalized_rel, start_line, requested_end_line)
+        mtime_ns = 0
+        if stat.revision_token and ":" in stat.revision_token:
+            try:
+                mtime_ns = int(stat.revision_token.split(":", 1)[0])
+            except ValueError:
+                mtime_ns = 0
         self.read_cache[key] = CachedFileRead(
-            path=rel_path,
+            path=normalized_rel,
             start_line=start_line,
             end_line=end_line,
-            mtime_ns=stat.st_mtime_ns,
-            size_bytes=stat.st_size,
+            mtime_ns=mtime_ns,
+            revision_token=stat.revision_token,
+            size_bytes=stat.size_bytes,
             total_lines=total_lines,
             content=content,
             observed_step=step,
         )
-        self.stale_paths.discard(rel_path)
+        self.stale_paths.discard(normalized_rel)
 
     def record_listing(self, output: dict[str, Any]) -> None:
         """Remember the latest workspace listing summary."""

@@ -1,6 +1,7 @@
-"""FastAPI application entrypoint for DevPilot."""
+"""FastAPI application entrypoint for DevPilot (compatible with local & Vercel runtimes)."""
 
 from datetime import datetime, timezone
+import hmac
 import logging
 from pathlib import Path
 import threading
@@ -28,7 +29,19 @@ from app.models.common import (
     WorkspaceUpdateRequest,
 )
 from app.models.errors import DevPilotError
-from app.security import SecurityPolicy, WorkspaceGuard, redact_secrets
+from app.security import (
+    SecurityPolicy,
+    VirtualWorkspaceGuard,
+    WorkspaceGuard,
+    redact_secrets,
+    validate_virtual_workspace_id,
+)
+from app.storage import (
+    LocalWorkspaceBackend,
+    PostgresRunStore,
+    PostgresWorkspaceBackend,
+    WorkspaceBackend,
+)
 from app.tools import ToolRegistry, create_default_tool_registry
 
 logger = logging.getLogger("devpilot.api")
@@ -69,11 +82,7 @@ def _build_error_response(
 ) -> JSONResponse:
     """Build a consistent structured JSON error response with secret redaction."""
     app_settings: Settings | None = getattr(request.app.state, "settings", None)
-    extra_secrets: tuple[str, ...] = (
-        (app_settings.gemini_api_key.get_secret_value(),)
-        if app_settings and app_settings.is_gemini_configured and app_settings.gemini_api_key
-        else ()
-    )
+    extra_secrets: tuple[str, ...] = app_settings.secret_values if app_settings else ()
     encoded_details = jsonable_encoder(details) if details is not None else None
     payload = ErrorResponse(
         error=ErrorDetail(
@@ -88,35 +97,112 @@ def _build_error_response(
     return JSONResponse(status_code=status_code, content=payload.model_dump(mode="json"))
 
 
+def _ensure_ephemeral_vercel_workspace(root: Path) -> None:
+    """Create writable /tmp starter workspace on Vercel when no external DB is configured."""
+    root.mkdir(parents=True, exist_ok=True)
+    if not any(root.iterdir()):
+        (root / "README.md").write_text(
+            "# DevPilot Vercel Ephemeral Workspace\n\n"
+            "No Postgres database URL is configured yet, so this instance uses "
+            "ephemeral container `/tmp` storage. Connect Vercel Postgres (`POSTGRES_URL`) "
+            "for durable cross-invocation runs and workspaces.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+
 def _build_workspace_context(
     settings: Settings,
-) -> tuple[WorkspaceGuard, SecurityPolicy, ToolRegistry]:
-    """Create workspace security and tool registry context from settings."""
-    guard = WorkspaceGuard(settings.workspace_root)
-    policy = SecurityPolicy(
-        workspace_guard=guard,
-        require_approval_for_risky_ops=settings.require_approval_for_risky_ops,
-    )
-    registry = create_default_tool_registry(policy)
-    return guard, policy, registry
+    *,
+    run_store: Any | None = None,
+) -> tuple[WorkspaceGuard | VirtualWorkspaceGuard, SecurityPolicy, WorkspaceBackend, ToolRegistry]:
+    """Create workspace security, storage backend, and tool registry from active settings."""
+    if isinstance(run_store, PostgresRunStore):
+        workspace_id = run_store.get_active_workspace_id()
+        guard: WorkspaceGuard | VirtualWorkspaceGuard = VirtualWorkspaceGuard(workspace_id)
+        policy = SecurityPolicy(
+            workspace_guard=guard,
+            require_approval_for_risky_ops=settings.require_approval_for_risky_ops,
+        )
+        backend: WorkspaceBackend = PostgresWorkspaceBackend(
+            run_store=run_store,
+            workspace_id=workspace_id,
+            security_policy=policy,
+        )
+    else:
+        local_guard = WorkspaceGuard(settings.workspace_root)
+        guard = local_guard
+        policy = SecurityPolicy(
+            workspace_guard=local_guard,
+            require_approval_for_risky_ops=settings.require_approval_for_risky_ops,
+        )
+        backend = LocalWorkspaceBackend(policy)
+
+    registry = create_default_tool_registry(policy, workspace_backend=backend)
+    return guard, policy, backend, registry
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def _authorize_api_request(request: Request, settings: Settings) -> None:
+    """Enforce optional bearer/token auth on operational endpoints when DEVPILOT_API_AUTH_TOKEN is set."""
+    if not settings.is_auth_enabled or settings.api_auth_token is None:
+        return
+    expected = settings.api_auth_token.get_secret_value().strip()
+    if not expected:
+        return
+
+    provided = (request.headers.get("X-DevPilot-Token") or "").strip()
+    if not provided:
+        auth_header = (request.headers.get("Authorization") or "").strip()
+        if auth_header.lower().startswith("bearer "):
+            provided = auth_header[7:].strip()
+
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise DevPilotError(
+            "Valid API authentication token required.",
+            error_code="UNAUTHORIZED",
+            status_code=401,
+        )
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    run_store_override: Any | None = None,
+) -> FastAPI:
     """Application factory creating a configured FastAPI instance."""
     base_settings = settings or get_settings()
     _configure_logging(base_settings.log_level)
 
-    run_db_path = base_settings.resolved_run_db_path
-    workspace_config_path = base_settings.resolved_workspace_config_path
-    workspace_store = WorkspaceConfigStore(workspace_config_path)
-    persisted_workspace = workspace_store.load()
-    resolved_settings = base_settings.model_copy(
-        update={
-            "workspace_root": persisted_workspace or base_settings.workspace_root,
-            "run_db_path": run_db_path,
-            "workspace_config_path": workspace_config_path,
-        }
-    )
+    storage_backend_mode = base_settings.resolved_storage_backend
+    execution_mode = base_settings.resolved_execution_mode
+    storage_durable = storage_backend_mode == "postgres" or not base_settings.is_vercel
+
+    workspace_store: WorkspaceConfigStore | None = None
+    if run_store_override is not None:
+        run_store = run_store_override
+        resolved_settings = base_settings
+        if isinstance(run_store, PostgresRunStore):
+            storage_backend_mode = "postgres"
+            storage_durable = True
+    elif storage_backend_mode == "postgres":
+        assert base_settings.database_url is not None
+        run_store = PostgresRunStore(base_settings.database_url.get_secret_value())
+        resolved_settings = base_settings
+    else:
+        if base_settings.is_vercel:
+            _ensure_ephemeral_vercel_workspace(base_settings.workspace_root)
+        run_db_path = base_settings.resolved_run_db_path
+        workspace_config_path = base_settings.resolved_workspace_config_path
+        workspace_store = WorkspaceConfigStore(workspace_config_path)
+        persisted_workspace = workspace_store.load()
+        resolved_settings = base_settings.model_copy(
+            update={
+                "workspace_root": persisted_workspace or base_settings.workspace_root,
+                "run_db_path": run_db_path,
+                "workspace_config_path": workspace_config_path,
+            }
+        )
+        run_store = SQLiteRunStore(run_db_path)
 
     application = FastAPI(
         title=resolved_settings.app_name,
@@ -127,15 +213,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.state.settings = resolved_settings
     application.state.workspace_store = workspace_store
+    application.state.storage_backend_mode = storage_backend_mode
+    application.state.storage_durable = storage_durable
+    application.state.execution_mode = execution_mode
     application.state.workspace_lock = threading.RLock()
     application.state.active_sync_runs = 0
-    run_store = SQLiteRunStore(run_db_path)
     application.state.run_store = run_store
-    application.state.run_manager = RunManager(run_store=run_store)
+    application.state.run_manager = RunManager(
+        run_store=run_store,
+        execution_mode=execution_mode,
+    )
 
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=resolved_settings.cors_origins,
+        allow_origins=resolved_settings.effective_cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -240,40 +331,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Return non-sensitive runtime configuration, workspace info, and tool catalog."""
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
-            _, _, registry = _build_workspace_context(current_settings)
+            guard, _, _, registry = _build_workspace_context(
+                current_settings, run_store=application.state.run_store
+            )
             return SystemInfoResponse(
                 app_name=current_settings.app_name,
                 app_version=current_settings.app_version,
                 environment=current_settings.environment,
                 gemini_configured=current_settings.is_gemini_configured,
                 gemini_model=current_settings.gemini_model,
-                workspace_root=str(current_settings.workspace_root),
+                workspace_root=guard.workspace_label,
                 max_agent_steps=current_settings.max_agent_steps,
                 max_retries=current_settings.max_retries,
                 max_consecutive_planning_failures=current_settings.max_consecutive_planning_failures,
                 require_approval_for_risky_ops=current_settings.require_approval_for_risky_ops,
+                storage_backend=(
+                    "ephemeral_tmp"
+                    if not application.state.storage_durable
+                    else application.state.storage_backend_mode
+                ),
+                execution_mode=application.state.execution_mode,
+                storage_durable=application.state.storage_durable,
+                auth_required=current_settings.is_auth_enabled,
                 tools=[tool.model_dump(mode="json") for tool in registry.list_metadata()],
             )
 
     @application.get("/api/v1/workspace", response_model=WorkspaceResponse, tags=["workspace"])
-    def get_workspace() -> WorkspaceResponse:
+    def get_workspace(request: Request) -> WorkspaceResponse:
         """Return active configured workspace path and whether switching is permitted."""
+        _authorize_api_request(request, application.state.settings)
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
+            store = application.state.run_store
             blocking = (
                 application.state.run_manager.active_blocking_runs_count()
                 + application.state.active_sync_runs
             )
+            if isinstance(store, PostgresRunStore):
+                ws_id = store.get_active_workspace_id()
+                ws_label = f"/workspaces/{ws_id}"
+                persisted = True
+            else:
+                ws_label = str(current_settings.workspace_root)
+                persisted = bool(
+                    application.state.workspace_store
+                    and application.state.workspace_store.config_path.exists()
+                )
             return WorkspaceResponse(
-                workspace_root=str(current_settings.workspace_root),
-                persisted=workspace_store.config_path.exists(),
+                workspace_root=ws_label,
+                persisted=persisted,
                 can_switch=blocking == 0,
                 active_runs_count=blocking,
+                storage_backend=application.state.storage_backend_mode,
             )
 
     @application.put("/api/v1/workspace", response_model=WorkspaceResponse, tags=["workspace"])
-    def update_workspace(payload: WorkspaceUpdateRequest) -> WorkspaceResponse:
+    def update_workspace(request: Request, payload: WorkspaceUpdateRequest) -> WorkspaceResponse:
         """Validate, persist, and switch the active configured workspace directory."""
+        _authorize_api_request(request, application.state.settings)
         with application.state.workspace_lock:
             blocking = (
                 application.state.run_manager.active_blocking_runs_count()
@@ -286,7 +401,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     status_code=409,
                     details={"active_runs_count": blocking},
                 )
-            validated_root = workspace_store.save(payload.workspace_root)
+            store = application.state.run_store
+            if isinstance(store, PostgresRunStore):
+                ws_id = validate_virtual_workspace_id(payload.workspace_root)
+                store.set_active_workspace_id(ws_id)
+                new_label = f"/workspaces/{ws_id}"
+                return WorkspaceResponse(
+                    workspace_root=new_label,
+                    persisted=True,
+                    can_switch=True,
+                    active_runs_count=0,
+                    storage_backend="postgres",
+                    message=f"Workspace switched to {new_label}",
+                )
+
+            ws_store = application.state.workspace_store
+            assert ws_store is not None
+            validated_root = ws_store.save(payload.workspace_root)
             current_settings: Settings = application.state.settings
             application.state.settings = current_settings.model_copy(
                 update={"workspace_root": validated_root}
@@ -296,17 +427,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 persisted=True,
                 can_switch=True,
                 active_runs_count=0,
+                storage_backend=application.state.storage_backend_mode,
                 message=f"Workspace switched to {validated_root}",
             )
 
     @application.get("/api/v1/workspace/files", tags=["workspace"])
     def list_workspace_files(
+        request: Request,
         directory: str = Query(default="."),
     ) -> dict[str, Any]:
         """List files inside the configured workspace via SecurityPolicy and ToolRegistry."""
+        _authorize_api_request(request, application.state.settings)
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
-        _, policy, registry = _build_workspace_context(current_settings)
+            _, policy, _, registry = _build_workspace_context(
+                current_settings, run_store=application.state.run_store
+            )
         return registry.execute(
             "list_files",
             {"directory": directory, "recursive": True, "max_entries": 250},
@@ -315,25 +451,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.get("/api/v1/workspace/file", tags=["workspace"])
     def read_workspace_file(
+        request: Request,
         path: str = Query(..., min_length=1),
         start_line: int = Query(default=1, ge=1),
         end_line: int | None = Query(default=None, ge=1),
     ) -> dict[str, Any]:
         """Read a workspace file via SecurityPolicy and ToolRegistry."""
+        _authorize_api_request(request, application.state.settings)
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
-        _, policy, registry = _build_workspace_context(current_settings)
+            _, policy, _, registry = _build_workspace_context(
+                current_settings, run_store=application.state.run_store
+            )
         args: dict[str, Any] = {"path": path, "start_line": start_line}
         if end_line is not None:
             args["end_line"] = end_line
         return registry.execute("read_file", args, security_policy=policy)
 
     @application.post("/api/v1/agent/run", response_model=AgentRunResult, tags=["agent"])
-    def run_agent(payload: AgentRunRequest) -> AgentRunResult:
+    def run_agent(request: Request, payload: AgentRunRequest) -> AgentRunResult:
         """Run the autonomous DevPilot agent synchronously and return the full result."""
+        _authorize_api_request(request, application.state.settings)
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
-            _, policy, registry = _build_workspace_context(current_settings)
+            _, policy, backend, registry = _build_workspace_context(
+                current_settings, run_store=application.state.run_store
+            )
             planner_factory = getattr(application.state, "planner_factory", None)
             planner = planner_factory(current_settings) if callable(planner_factory) else None
             orchestrator = AgentOrchestrator(
@@ -341,6 +484,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 tool_registry=registry,
                 security_policy=policy,
                 planner=planner,
+                workspace_backend=backend,
             )
             application.state.active_sync_runs += 1
         try:
@@ -357,21 +501,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status_code=status.HTTP_202_ACCEPTED,
         tags=["agent"],
     )
-    def start_agent_run(payload: AgentRunRequest) -> AgentRunResult:
-        """Start an asynchronous agent run for live progress tracking and approvals."""
+    def start_agent_run(request: Request, payload: AgentRunRequest) -> AgentRunResult:
+        """Start an asynchronous/serverless agent run for live progress tracking and approvals."""
+        _authorize_api_request(request, application.state.settings)
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
             run_manager: RunManager = application.state.run_manager
             planner_factory = getattr(application.state, "planner_factory", None)
+            _, _, backend, _ = _build_workspace_context(
+                current_settings, run_store=application.state.run_store
+            )
             return run_manager.start_run(
                 payload.objective,
                 settings=current_settings,
                 planner_factory=planner_factory,
+                workspace_backend=backend,
             )
 
+    @application.post(
+        "/api/v1/agent/runs/{run_id}/step",
+        response_model=AgentRunResult,
+        tags=["agent"],
+    )
+    def step_agent_run(request: Request, run_id: str) -> AgentRunResult:
+        """Advance a serverless run by one durable step and return updated status."""
+        _authorize_api_request(request, application.state.settings)
+        with application.state.workspace_lock:
+            current_settings: Settings = application.state.settings
+            run_manager: RunManager = application.state.run_manager
+            planner_factory = getattr(application.state, "planner_factory", None)
+            _, _, backend, _ = _build_workspace_context(
+                current_settings, run_store=application.state.run_store
+            )
+        return run_manager.step_run(
+            run_id,
+            settings=current_settings,
+            planner_factory=planner_factory,
+            workspace_backend=backend,
+        )
+
     @application.get("/api/v1/agent/runs", response_model=list[AgentRunResult], tags=["agent"])
-    def list_agent_runs() -> list[AgentRunResult]:
+    def list_agent_runs(request: Request) -> list[AgentRunResult]:
         """List recent agent runs and their statuses."""
+        _authorize_api_request(request, application.state.settings)
         run_manager: RunManager = application.state.run_manager
         return run_manager.list_runs()
 
@@ -380,8 +552,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response_model=AgentRunResult,
         tags=["agent"],
     )
-    def get_agent_run(run_id: str) -> AgentRunResult:
+    def get_agent_run(request: Request, run_id: str) -> AgentRunResult:
         """Retrieve the live state, execution log, and verification status of a run."""
+        _authorize_api_request(request, application.state.settings)
         run_manager: RunManager = application.state.run_manager
         return run_manager.get_run(run_id)
 
@@ -391,13 +564,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tags=["agent"],
     )
     def submit_agent_approval(
-        run_id: str, payload: ApprovalDecisionRequest
+        request: Request, run_id: str, payload: ApprovalDecisionRequest
     ) -> AgentRunResult:
         """Approve or reject a pending high-risk operation and resume/halt safely."""
+        _authorize_api_request(request, application.state.settings)
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
             run_manager: RunManager = application.state.run_manager
             planner_factory = getattr(application.state, "planner_factory", None)
+            _, _, backend, _ = _build_workspace_context(
+                current_settings, run_store=application.state.run_store
+            )
             return run_manager.submit_approval(
                 run_id,
                 approval_id=payload.approval_id,
@@ -405,6 +582,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 reason=payload.reason,
                 settings=current_settings,
                 planner_factory=planner_factory,
+                workspace_backend=backend,
             )
 
     return application

@@ -7,6 +7,10 @@
     activeRunId: null,
     activeRunWorkspace: null,
     currentWorkspaceRoot: null,
+    executionMode: "local",
+    storageBackend: "local",
+    storageDurable: true,
+    authRequired: false,
     pollTimer: null,
     pollInFlight: false,
     pollGeneration: 0,
@@ -160,9 +164,21 @@
     els.runBtn.textContent = "Run Task";
   }
 
+  function getStoredApiToken() {
+    try {
+      return typeof window !== "undefined" && window.sessionStorage
+        ? window.sessionStorage.getItem("devpilot_api_token") || ""
+        : "";
+    } catch {
+      return "";
+    }
+  }
+
   async function apiFetch(url, options = {}) {
+    const token = getStoredApiToken().trim();
+    const authHeaders = token ? { "X-DevPilot-Token": token } : {};
     const response = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      headers: { "Content-Type": "application/json", ...authHeaders, ...(options.headers || {}) },
       ...options,
     });
     const text = await response.text();
@@ -531,11 +547,24 @@
       state.maxRetries = info.max_retries;
       state.maxPlanningFailures = info.max_consecutive_planning_failures;
       state.currentWorkspaceRoot = info.workspace_root;
+      state.executionMode = info.execution_mode || "local";
+      state.storageBackend = info.storage_backend || "local";
+      state.storageDurable = info.storage_durable !== false;
+      state.authRequired = Boolean(info.auth_required);
       els.limitsStatus.textContent =
         `${info.max_agent_steps} steps / ${info.max_retries} retries / ${info.max_consecutive_planning_failures} plan fails`;
       els.workspacePath.textContent = info.workspace_root;
       if (els.workspaceInput && !els.workspaceInput.value.trim()) {
         els.workspaceInput.value = info.workspace_root;
+      }
+      if (els.workspaceInput && state.storageBackend === "postgres") {
+        els.workspaceInput.placeholder = "Virtual workspace ID (e.g. default, project-a)";
+      }
+      if (!state.storageDurable && els.workspaceFeedback && !els.workspaceFeedback.textContent.trim()) {
+        showWorkspaceFeedback(
+          "Running with ephemeral /tmp storage on Vercel; attach Postgres (POSTGRES_URL) for durable runs and files.",
+          "error"
+        );
       }
     } catch (err) {
       els.healthStatus.textContent = "Offline";
@@ -618,7 +647,13 @@
 
     state.pollInFlight = true;
     try {
-      const run = await apiFetch(`/api/v1/agent/runs/${encodeURIComponent(runId)}`);
+      const useStepEndpoint = state.executionMode === "serverless";
+      const run = await apiFetch(
+        useStepEndpoint
+          ? `/api/v1/agent/runs/${encodeURIComponent(runId)}/step`
+          : `/api/v1/agent/runs/${encodeURIComponent(runId)}`,
+        useStepEndpoint ? { method: "POST" } : {}
+      );
       if (generation !== state.pollGeneration || state.activeRunId !== runId) {
         return;
       }

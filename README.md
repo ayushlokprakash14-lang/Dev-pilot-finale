@@ -56,3 +56,45 @@ Then open in your browser:
 ```powershell
 .venv\Scripts\pytest.exe -v
 ```
+
+
+## Vercel Deployment (Single-Repo Setup)
+
+DeskPilot deploys directly from GitHub to a single Vercel project using Vercel's native Python/FastAPI runtime (`app/main.py` exporting `app`), serving both the FastAPI API and the static web dashboard from one URL.
+
+### Included Vercel Configuration
+
+- `vercel.json`: Sets Fluid Compute `maxDuration: 300` on `app/main.py` and excludes tests/local runtime artifacts via `excludeFiles`.
+- `.python-version`: Pins Python `3.12` on Vercel.
+- `.vercelignore`: Excludes `.venv/`, local `.env`, `.devpilot/`, `tests/`, `agent_challenge/`, and temporary artifacts.
+- `requirements.txt` / `requirements-dev.txt`: Keeps runtime bundle lean for Vercel while keeping `pytest` and `playwright` in `requirements-dev.txt` for local testing.
+
+### Vercel Environment Variables
+
+Configure these in **Vercel Project Settings -> Environment Variables**:
+
+- **Required for AI execution**:
+  - `DEVPILOT_GEMINI_API_KEY`: Your Google Gemini API key.
+- **Required for durable runs & persistent virtual workspaces**:
+  - `POSTGRES_URL` (automatically injected when linking Neon / Vercel Postgres) or `DATABASE_URL` / `DEVPILOT_DATABASE_URL`.
+  - When a PostgreSQL URL is present, DeskPilot automatically switches to `postgres` storage and `serverless` step execution (`POST /api/v1/agent/runs/{run_id}/step`) so long agent runs survive across serverless invocations.
+  - Without Postgres on Vercel, DeskPilot falls back cleanly to ephemeral `/tmp/devpilot_runtime` storage so health checks and UI remain operational.
+- **Optional security & tuning**:
+  - `DEVPILOT_API_AUTH_TOKEN`: Protects `/api/*` endpoints with `Authorization: Bearer <token>` or `X-DevPilot-Token` (UI clients can store the token in `sessionStorage` under `devpilot_api_token`).
+  - `DEVPILOT_STORAGE_BACKEND` (`auto`, `local`, `postgres`)
+  - `DEVPILOT_EXECUTION_MODE` (`auto`, `local`, `serverless`)
+  - `DEVPILOT_GEMINI_TIMEOUT_SECONDS` (default per-request Gemini HTTP timeout)
+
+### GitHub -> Vercel Workflow
+
+1. Push this repository to GitHub.
+2. In Vercel, click **Add New... -> Project** and import the repository.
+3. Attach a PostgreSQL database (Neon / Vercel Postgres) so `POSTGRES_URL` is set, and add `DEVPILOT_GEMINI_API_KEY`.
+4. Click **Deploy**. Verify `/health` and the dashboard `/` on the generated URL.
+
+### Local Test Setup
+
+```powershell
+pip install -r requirements-dev.txt
+pytest -v
+```

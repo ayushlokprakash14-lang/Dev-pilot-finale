@@ -31,6 +31,7 @@ from app.models.errors import (
     ToolValidationError,
 )
 from app.security.policy import RiskLevel, SecurityPolicy, redact_secrets
+from app.storage.workspace_backend import LocalWorkspaceBackend, WorkspaceBackend
 from app.tools.registry import ToolMetadata, ToolRegistry
 from app.verification import (
     FileExpectation,
@@ -185,20 +186,18 @@ class AgentOrchestrator:
         security_policy: SecurityPolicy,
         planner: AgentPlanner | None = None,
         approval_handler: ApprovalHandler | None = None,
+        workspace_backend: WorkspaceBackend | None = None,
     ) -> None:
         self.settings = settings
         self.tool_registry = tool_registry
         self.security_policy = security_policy
         self.planner = planner
         self.approval_handler = approval_handler
+        self.workspace_backend = workspace_backend or LocalWorkspaceBackend(security_policy)
         self.max_steps = settings.max_agent_steps
         self.max_retries = settings.max_retries
         self.max_consecutive_planning_failures = settings.max_consecutive_planning_failures
-        self._secret_tuple: tuple[str, ...] = (
-            (settings.gemini_api_key.get_secret_value(),)
-            if settings.is_gemini_configured and settings.gemini_api_key
-            else ()
-        )
+        self._secret_tuple: tuple[str, ...] = settings.secret_values
 
     def _sanitize_text(self, value: str) -> str:
         return redact_secrets(value, extra_secrets=self._secret_tuple)
@@ -471,6 +470,7 @@ class AgentOrchestrator:
             start_line=getattr(validated, "start_line", 1),
             end_line=getattr(validated, "end_line", None),
             security_policy=self.security_policy,
+            workspace_backend=self.workspace_backend,
         )
 
     def _execute_tool_call(
@@ -558,6 +558,7 @@ class AgentOrchestrator:
                         requested_end_line=call.arguments.get("end_line"),
                         step=step,
                         security_policy=self.security_policy,
+                        workspace_backend=self.workspace_backend,
                     )
                 elif call.name == "list_files":
                     session.context_manager.record_listing(output)
@@ -872,6 +873,7 @@ class AgentOrchestrator:
             expected_outcomes=session.plan.expected_outcomes if session.plan else [],
             observed_paths=observed_paths,
             observed_directories=observed_directories,
+            workspace_backend=self.workspace_backend,
         ).verify()
         session.verification_results = [verification]
 
@@ -914,104 +916,105 @@ class AgentOrchestrator:
         )
         return session
 
-    def _execute_loop(
+    def _run_one_turn(
         self,
         session: AgentSession,
         *,
         planner: AgentPlanner,
         tools_metadata: list[ToolMetadata],
         on_update: SessionUpdateCallback | None = None,
-    ) -> AgentSession:
-        """Run the bounded step-by-step execution loop until completion, pause, or failure."""
+    ) -> bool:
+        """Execute a single planner turn and its tool calls. Returns True if execution continues."""
         assert session.plan is not None
-        session.status = AgentState.EXECUTING
-        self._emit_update(session, on_update)
-
-        while session.steps_executed < session.max_steps:
-            session.steps_executed += 1
-            bounded_history = session.context_manager.build_bounded_history(session.history)
-            try:
-                turn = self._call_with_retry(
-                    session,
-                    lambda: planner.next_turn(
-                        objective=session.objective,
-                        plan=session.plan,
-                        history=bounded_history,
-                        tools=tools_metadata,
-                    ),
-                    action_name="planner_turn",
-                    step=session.steps_executed,
-                    state=AgentState.EXECUTING,
-                    on_update=on_update,
-                )
-            except PlannerError as exc:
-                session.status = AgentState.FAILED
-                session.error = self._sanitize_text(exc.message)
-                session.stop_reason = session.error
-                self._emit_update(session, on_update)
-                return session
-
-            assert isinstance(turn, PlannerTurn)
-            if turn.revised_plan is not None:
-                session.plan = turn.revised_plan
-                self._record_log(
-                    session,
-                    step=session.steps_executed,
-                    state=AgentState.PLANNING,
-                    action="replan",
-                    status="replanned",
-                    details={
-                        "revision": turn.revised_plan.revision,
-                        "reason": turn.revised_plan.replan_reason,
-                        "summary": turn.revised_plan.summary,
-                    },
-                    on_update=on_update,
-                )
-
-            intent_summary = turn.reasoning_summary or turn.thought
-            if intent_summary and turn.tool_calls:
-                self._record_log(
-                    session,
-                    step=session.steps_executed,
-                    state=AgentState.EXECUTING,
-                    action="step_intent",
-                    status="planned",
-                    details={"summary": intent_summary},
-                    on_update=on_update,
-                )
-
-            session.history.append(
-                ConversationMessage(
-                    role="model",
-                    text=intent_summary,
-                    tool_calls=turn.tool_calls,
-                    raw_model_content=turn.raw_model_content,
-                )
-            )
-
-            if turn.is_complete or not turn.tool_calls:
-                proposed = (
-                    turn.final_answer
-                    or turn.reasoning_summary
-                    or turn.thought
-                    or "Objective completed."
-                )
-                return self._verify_and_finalize(
-                    session,
-                    proposed_summary=proposed,
-                    on_update=on_update,
-                )
-
-            should_continue = self._process_tool_calls(
+        session.steps_executed += 1
+        bounded_history = session.context_manager.build_bounded_history(session.history)
+        try:
+            turn = self._call_with_retry(
                 session,
-                turn.tool_calls,
-                planner=planner,
-                tools_metadata=tools_metadata,
+                lambda: planner.next_turn(
+                    objective=session.objective,
+                    plan=session.plan,
+                    history=bounded_history,
+                    tools=tools_metadata,
+                ),
+                action_name="planner_turn",
+                step=session.steps_executed,
+                state=AgentState.EXECUTING,
                 on_update=on_update,
             )
-            if not should_continue:
-                return session
+        except PlannerError as exc:
+            session.status = AgentState.FAILED
+            session.error = self._sanitize_text(exc.message)
+            session.stop_reason = session.error
+            self._emit_update(session, on_update)
+            return False
 
+        assert isinstance(turn, PlannerTurn)
+        if turn.revised_plan is not None:
+            session.plan = turn.revised_plan
+            self._record_log(
+                session,
+                step=session.steps_executed,
+                state=AgentState.PLANNING,
+                action="replan",
+                status="replanned",
+                details={
+                    "revision": turn.revised_plan.revision,
+                    "reason": turn.revised_plan.replan_reason,
+                    "summary": turn.revised_plan.summary,
+                },
+                on_update=on_update,
+            )
+
+        intent_summary = turn.reasoning_summary or turn.thought
+        if intent_summary and turn.tool_calls:
+            self._record_log(
+                session,
+                step=session.steps_executed,
+                state=AgentState.EXECUTING,
+                action="step_intent",
+                status="planned",
+                details={"summary": intent_summary},
+                on_update=on_update,
+            )
+
+        session.history.append(
+            ConversationMessage(
+                role="model",
+                text=intent_summary,
+                tool_calls=turn.tool_calls,
+                raw_model_content=turn.raw_model_content,
+            )
+        )
+
+        if turn.is_complete or not turn.tool_calls:
+            proposed = (
+                turn.final_answer
+                or turn.reasoning_summary
+                or turn.thought
+                or "Objective completed."
+            )
+            self._verify_and_finalize(
+                session,
+                proposed_summary=proposed,
+                on_update=on_update,
+            )
+            return False
+
+        return self._process_tool_calls(
+            session,
+            turn.tool_calls,
+            planner=planner,
+            tools_metadata=tools_metadata,
+            on_update=on_update,
+        )
+
+    def _fail_max_steps(
+        self,
+        session: AgentSession,
+        *,
+        on_update: SessionUpdateCallback | None = None,
+    ) -> AgentSession:
         limit_msg = f"Reached maximum agent step limit ({session.max_steps})."
         session.status = AgentState.FAILED
         session.error = limit_msg
@@ -1027,9 +1030,34 @@ class AgentOrchestrator:
         )
         return session
 
+    def _execute_loop(
+        self,
+        session: AgentSession,
+        *,
+        planner: AgentPlanner,
+        tools_metadata: list[ToolMetadata],
+        on_update: SessionUpdateCallback | None = None,
+    ) -> AgentSession:
+        """Run the bounded step-by-step execution loop until completion, pause, or failure."""
+        assert session.plan is not None
+        session.status = AgentState.EXECUTING
+        self._emit_update(session, on_update)
+
+        while session.steps_executed < session.max_steps:
+            should_continue = self._run_one_turn(
+                session,
+                planner=planner,
+                tools_metadata=tools_metadata,
+                on_update=on_update,
+            )
+            if not should_continue:
+                return session
+
+        return self._fail_max_steps(session, on_update=on_update)
+
     def _validate_session_workspace(self, session: AgentSession) -> None:
-        """Bind or verify a session against this orchestrator's active workspace root."""
-        active_root = str(self.security_policy.workspace_guard.workspace_root)
+        """Bind or verify a session against this orchestrator's active workspace label."""
+        active_root = self.workspace_backend.workspace_label
         if session.workspace_root is None:
             session.workspace_root = active_root
         elif session.workspace_root != active_root:
@@ -1039,17 +1067,15 @@ class AgentOrchestrator:
                 status_code=409,
             )
 
-    def run_session(
+    def _prepare_plan_phase(
         self,
         session: AgentSession,
         *,
+        planner: AgentPlanner,
+        tools_metadata: list[ToolMetadata],
         on_update: SessionUpdateCallback | None = None,
-    ) -> AgentSession:
-        """Execute a prepared AgentSession from PLANNING through verification."""
-        self._validate_session_workspace(session)
-        planner = self._resolve_planner()
-        tools_metadata = self.tool_registry.list_metadata()
-
+    ) -> bool:
+        """Execute initial planning step and initialize session history."""
         session.status = AgentState.PLANNING
         self._record_log(
             session,
@@ -1082,7 +1108,7 @@ class AgentOrchestrator:
             session.error = self._sanitize_text(exc.message)
             session.stop_reason = session.error
             self._emit_update(session, on_update)
-            return session
+            return False
 
         session.plan = plan
         self._record_log(
@@ -1115,12 +1141,72 @@ class AgentOrchestrator:
                 ),
             )
         ]
+        session.status = AgentState.EXECUTING
+        self._emit_update(session, on_update)
+        return True
+
+    def run_session(
+        self,
+        session: AgentSession,
+        *,
+        on_update: SessionUpdateCallback | None = None,
+    ) -> AgentSession:
+        """Execute a prepared AgentSession from PLANNING through verification."""
+        self._validate_session_workspace(session)
+        planner = self._resolve_planner()
+        tools_metadata = self.tool_registry.list_metadata()
+        if not self._prepare_plan_phase(
+            session,
+            planner=planner,
+            tools_metadata=tools_metadata,
+            on_update=on_update,
+        ):
+            return session
         return self._execute_loop(
             session,
             planner=planner,
             tools_metadata=tools_metadata,
             on_update=on_update,
         )
+
+    def step_session(
+        self,
+        session: AgentSession,
+        *,
+        on_update: SessionUpdateCallback | None = None,
+    ) -> AgentSession:
+        """Advance a stateless/serverless AgentSession by at most one bounded step."""
+        self._validate_session_workspace(session)
+        if session.status in {
+            AgentState.COMPLETED,
+            AgentState.FAILED,
+            AgentState.INTERRUPTED,
+            AgentState.AWAITING_APPROVAL,
+        }:
+            return session
+
+        planner = self._resolve_planner()
+        tools_metadata = self.tool_registry.list_metadata()
+
+        if session.status == AgentState.PENDING or session.plan is None:
+            self._prepare_plan_phase(
+                session,
+                planner=planner,
+                tools_metadata=tools_metadata,
+                on_update=on_update,
+            )
+            return session
+
+        if session.steps_executed >= session.max_steps:
+            return self._fail_max_steps(session, on_update=on_update)
+
+        self._run_one_turn(
+            session,
+            planner=planner,
+            tools_metadata=tools_metadata,
+            on_update=on_update,
+        )
+        return session
 
     def start_session(
         self,
@@ -1137,7 +1223,7 @@ class AgentOrchestrator:
         session = AgentSession(
             run_id=run_id or uuid4().hex,
             objective=cleaned_objective,
-            workspace_root=str(self.security_policy.workspace_guard.workspace_root),
+            workspace_root=self.workspace_backend.workspace_label,
             max_steps=self.max_steps,
             max_retries=self.max_retries,
             max_consecutive_planning_failures=self.max_consecutive_planning_failures,
@@ -1151,6 +1237,7 @@ class AgentOrchestrator:
         approval_id: str,
         decision: Literal["approve", "reject"],
         reason: str | None = None,
+        continue_loop: bool = True,
         on_update: SessionUpdateCallback | None = None,
     ) -> AgentSession:
         """Resume or halt a paused session after explicit user approval or rejection."""
@@ -1240,7 +1327,7 @@ class AgentOrchestrator:
             first_call_approved=True,
             on_update=on_update,
         )
-        if not should_continue:
+        if not should_continue or not continue_loop:
             return session
 
         return self._execute_loop(

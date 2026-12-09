@@ -2,7 +2,8 @@
 
 from enum import StrEnum
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 
 from app.models.errors import DevPilotError, SecurityViolationError, WorkspaceBoundaryError
@@ -54,6 +55,11 @@ class WorkspaceGuard:
     def __init__(self, workspace_root: Path) -> None:
         self.workspace_root = workspace_root.expanduser().resolve()
 
+    @property
+    def workspace_label(self) -> str:
+        """Return canonical display identifier for this workspace."""
+        return str(self.workspace_root)
+
     @staticmethod
     def _validate_raw_path_syntax(candidate: str | Path) -> str:
         raw_str = str(candidate)
@@ -99,6 +105,123 @@ class WorkspaceGuard:
         return "." if str(rel) == "." else rel.as_posix()
 
 
+_VIRTUAL_WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_virtual_workspace_id(candidate: str | Path) -> str:
+    """Validate and normalize a logical workspace identifier for virtual cloud workspaces."""
+    if not isinstance(candidate, (str, Path)):
+        raise DevPilotError(
+            "Workspace path must be a string identifier or path.",
+            error_code="INVALID_WORKSPACE_PATH",
+            status_code=400,
+        )
+    cleaned = str(candidate).strip().replace("\\", "/")
+    if not cleaned:
+        raise DevPilotError(
+            "Workspace path must not be blank.",
+            error_code="INVALID_WORKSPACE_PATH",
+            status_code=400,
+        )
+    WorkspaceGuard._validate_raw_path_syntax(cleaned)
+    raw_parts = [p for p in cleaned.split("/") if p]
+    if ".." in raw_parts:
+        raise WorkspaceBoundaryError(
+            "Workspace path must not contain traversal segments ('..')."
+        )
+    if cleaned.startswith("/"):
+        if cleaned == "/workspaces":
+            raise DevPilotError(
+                "Workspace name is required after /workspaces/.",
+                error_code="INVALID_WORKSPACE_PATH",
+                status_code=400,
+            )
+        if not cleaned.startswith("/workspaces/"):
+            raise WorkspaceBoundaryError(
+                "External host paths are not permitted in cloud workspace mode."
+            )
+        cleaned = cleaned[len("/workspaces/") :]
+
+    cleaned = cleaned.strip("/")
+    if "/" in cleaned or not _VIRTUAL_WORKSPACE_ID_RE.fullmatch(cleaned):
+        raise DevPilotError(
+            "Cloud workspace must be a valid name or '/workspaces/<name>' identifier.",
+            error_code="INVALID_WORKSPACE_PATH",
+            status_code=400,
+        )
+    lowered = cleaned.rstrip(" .").lower()
+    if lowered in _PROTECTED_DIR_NAMES or lowered == ".env" or lowered.startswith(".env."):
+        raise SecurityViolationError(
+            "Workspace root cannot be a protected environment or internal directory."
+        )
+    return cleaned
+
+
+class VirtualWorkspaceGuard:
+    """Lexical path-containment guard for DB/object-backed cloud workspaces."""
+
+    def __init__(self, workspace_id: str) -> None:
+        self.workspace_id = validate_virtual_workspace_id(workspace_id)
+        self.workspace_root = PurePosixPath(f"/workspaces/{self.workspace_id}")
+
+    @property
+    def workspace_label(self) -> str:
+        """Return canonical virtual workspace display identifier."""
+        return f"/workspaces/{self.workspace_id}"
+
+    def resolve_path(self, candidate: str | Path) -> PurePosixPath:
+        """Resolve a candidate path cleanly inside the virtual POSIX root without host access."""
+        rel = self.resolve_virtual_relative(candidate)
+        return self.workspace_root if rel == "." else self.workspace_root / rel
+
+    def resolve_virtual_relative(self, candidate: str | Path) -> str:
+        """Normalize a relative workspace path and block traversal, ADS, and external escapes."""
+        raw_str = WorkspaceGuard._validate_raw_path_syntax(candidate).strip().replace("\\", "/")
+        if not raw_str or raw_str == ".":
+            return "."
+
+        if ".." in raw_str.split("/"):
+            raise WorkspaceBoundaryError(
+                "Path escapes the configured workspace boundary.",
+                details={"requested_path": raw_str if not raw_str.startswith("/") else "<external>"},
+            )
+
+        prefix = self.workspace_label
+        if raw_str == prefix:
+            return "."
+        if raw_str.startswith(f"{prefix}/"):
+            raw_str = raw_str[len(prefix) + 1 :]
+        elif raw_str.startswith("/") or (len(raw_str) >= 2 and raw_str[0].isalpha() and raw_str[1] == ":"):
+            raise WorkspaceBoundaryError(
+                "Path escapes the configured workspace boundary.",
+                details={"requested_path": "<external>"},
+            )
+
+        while raw_str.startswith("./"):
+            raw_str = raw_str[2:]
+        if not raw_str or raw_str == ".":
+            return "."
+        normalized = posixpath.normpath(raw_str)
+        if normalized == ".":
+            return "."
+        if normalized.startswith("..") or normalized.startswith("/"):
+            raise WorkspaceBoundaryError(
+                "Path escapes the configured workspace boundary.",
+                details={"requested_path": raw_str},
+            )
+        return normalized
+
+    def relative_posix(self, resolved_path: Path | PurePosixPath | str) -> str:
+        """Return normalized workspace-relative POSIX string for a virtual path."""
+        if isinstance(resolved_path, str):
+            return self.resolve_virtual_relative(resolved_path)
+        if isinstance(resolved_path, PurePosixPath):
+            if resolved_path == self.workspace_root:
+                return "."
+            return resolved_path.relative_to(self.workspace_root).as_posix()
+        return self.resolve_virtual_relative(resolved_path.as_posix())
+
+
 class SecurityPolicy:
     """Evaluates whether an operation is allowed, gated on approval, or denied."""
 
@@ -110,7 +233,7 @@ class SecurityPolicy:
     def __init__(
         self,
         *,
-        workspace_guard: WorkspaceGuard,
+        workspace_guard: WorkspaceGuard | VirtualWorkspaceGuard,
         require_approval_for_risky_ops: bool = True,
         allowed_commands: frozenset[str] | None = None,
     ) -> None:
@@ -126,20 +249,35 @@ class SecurityPolicy:
             return OperationDecision.REQUIRE_APPROVAL
         return OperationDecision.ALLOW
 
-    def is_protected_path(self, resolved_path: Path) -> bool:
-        """Return True if the resolved workspace path targets sensitive files or VCS internals."""
-        rel = resolved_path.relative_to(self.workspace_guard.workspace_root)
-        # Strip trailing spaces/dots to block Windows normalization tricks like '.env.' or '.git '.
-        normalized_parts = [part.rstrip(" .").lower() for part in rel.parts]
+    @staticmethod
+    def _is_protected_parts(parts: tuple[str, ...] | list[str]) -> bool:
+        """Check normalized path components against protected VCS and env files."""
+        normalized_parts = [part.rstrip(" .").lower() for part in parts if part and part != "."]
         if any(part in _PROTECTED_DIR_NAMES for part in normalized_parts):
             return True
-        name = resolved_path.name.rstrip(" .").lower()
-        if (name == ".env" or name.startswith(".env.")) and name not in _ALLOWED_ENV_TEMPLATES:
-            return True
+        if normalized_parts:
+            name = normalized_parts[-1]
+            if (name == ".env" or name.startswith(".env.")) and name not in _ALLOWED_ENV_TEMPLATES:
+                return True
         return False
+
+    def is_protected_path(self, resolved_path: Path | PurePosixPath) -> bool:
+        """Return True if the resolved workspace path targets sensitive files or VCS internals."""
+        rel = resolved_path.relative_to(self.workspace_guard.workspace_root)
+        return self._is_protected_parts(rel.parts)
+
+    def is_protected_relative_path(self, rel_posix: str) -> bool:
+        """Return True if a workspace-relative POSIX path targets protected files."""
+        if not rel_posix or rel_posix == ".":
+            return False
+        return self._is_protected_parts(rel_posix.split("/"))
 
     def validate_workspace_path(self, candidate: str | Path) -> Path:
         """Resolve a path within workspace_root and block protected secret/VCS paths."""
+        if isinstance(self.workspace_guard, VirtualWorkspaceGuard):
+            raise SecurityViolationError(
+                "Local filesystem path resolution is disabled in virtual cloud workspace mode."
+            )
         resolved = self.workspace_guard.resolve_path(candidate)
         if self.is_protected_path(resolved):
             raise SecurityViolationError(
@@ -147,6 +285,19 @@ class SecurityPolicy:
                 details={"requested_path": self.workspace_guard.relative_posix(resolved)},
             )
         return resolved
+
+    def validate_virtual_path(self, candidate: str | Path) -> str:
+        """Resolve a relative POSIX path for either virtual or local workspace policies."""
+        if isinstance(self.workspace_guard, VirtualWorkspaceGuard):
+            rel = self.workspace_guard.resolve_virtual_relative(candidate)
+            if self.is_protected_relative_path(rel):
+                raise SecurityViolationError(
+                    "Access to protected environment or VCS files is prohibited.",
+                    details={"requested_path": rel},
+                )
+            return rel
+        resolved = self.validate_workspace_path(candidate)
+        return self.workspace_guard.relative_posix(resolved)
 
     def validate_command_executable(self, executable: str) -> str:
         """Ensure only explicitly allowlisted executables can be invoked."""

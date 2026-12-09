@@ -1,11 +1,11 @@
 """SQLite-backed persistent run and approval storage for DevPilot."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 from app.agent.context import ContextManager
 from app.agent.llm import ConversationMessage, ExecutionPlan, PlannedToolCall, ToolObservation
@@ -76,12 +76,14 @@ class SQLiteRunStore:
                         context_json TEXT NOT NULL DEFAULT '{}',
                         stop_reason TEXT,
                         error TEXT,
+                        lease_owner TEXT,
+                        lease_expires_at TEXT,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     )
                     """
                 )
-                # Safe additive schema migration for pre-Phase-6 DBs
+                # Safe additive schema migration for pre-Phase-6/7 DBs
                 existing_cols = {
                     row["name"]
                     for row in conn.execute("PRAGMA table_info(runs);").fetchall()
@@ -94,6 +96,10 @@ class SQLiteRunStore:
                     conn.execute("ALTER TABLE runs ADD COLUMN stop_reason TEXT;")
                 if "workspace_root" not in existing_cols:
                     conn.execute("ALTER TABLE runs ADD COLUMN workspace_root TEXT;")
+                if "lease_owner" not in existing_cols:
+                    conn.execute("ALTER TABLE runs ADD COLUMN lease_owner TEXT;")
+                if "lease_expires_at" not in existing_cols:
+                    conn.execute("ALTER TABLE runs ADD COLUMN lease_expires_at TEXT;")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs (created_at DESC);"
                 )
@@ -129,67 +135,8 @@ class SQLiteRunStore:
         return redact_secrets(value, extra_secrets=extra_secrets)
 
     @staticmethod
-    def _row_to_session(row: sqlite3.Row) -> AgentSession:
-        plan_raw = json.loads(row["plan_json"]) if row["plan_json"] else None
-        pending_approval = (
-            json.loads(row["pending_approval_json"]) if row["pending_approval_json"] else None
-        )
-        pending_call_raw = (
-            json.loads(row["pending_call_json"]) if row["pending_call_json"] else None
-        )
-        return AgentSession(
-            run_id=row["run_id"],
-            objective=row["objective"],
-            workspace_root=row["workspace_root"],
-            status=AgentState(row["status"]),
-            plan=ExecutionPlan.model_validate(plan_raw) if plan_raw else None,
-            final_summary=row["final_summary"],
-            steps_executed=row["steps_executed"],
-            retries_used=row["retries_used"],
-            planning_failures=row["planning_failures"],
-            max_steps=row["max_steps"],
-            max_retries=row["max_retries"],
-            max_consecutive_planning_failures=row["max_consecutive_planning_failures"],
-            execution_log=[
-                ExecutionLogEntry.model_validate(item)
-                for item in json.loads(row["execution_log_json"])
-            ],
-            modified_files=json.loads(row["modified_files_json"]),
-            verification_results=[
-                VerificationResult.model_validate(item)
-                for item in json.loads(row["verification_results_json"])
-            ],
-            verified=bool(row["verified"]),
-            pending_approval=pending_approval,
-            pending_call=(
-                PlannedToolCall.model_validate(pending_call_raw) if pending_call_raw else None
-            ),
-            pending_remaining_calls=[
-                PlannedToolCall.model_validate(item)
-                for item in json.loads(row["pending_remaining_calls_json"])
-            ],
-            pending_observations=[
-                ToolObservation.model_validate(item)
-                for item in json.loads(row["pending_observations_json"])
-            ],
-            history=[
-                ConversationMessage.model_validate(item)
-                for item in json.loads(row["history_json"])
-            ],
-            file_expectations=[
-                FileExpectation.model_validate(item)
-                for item in json.loads(row["file_expectations_json"])
-            ],
-            consumed_approval_ids=set(json.loads(row["consumed_approval_ids_json"])),
-            completed_mutations=set(json.loads(row["completed_mutations_json"])),
-            context_manager=ContextManager.model_validate(
-                json.loads(row["context_json"]) if row["context_json"] else {}
-            ),
-            stop_reason=row["stop_reason"],
-            error=row["error"],
-            created_at=datetime.fromisoformat(row["created_at"]),
-            updated_at=datetime.fromisoformat(row["updated_at"]),
-        )
+    def _row_to_session(row: sqlite3.Row | Mapping[str, Any]) -> AgentSession:
+        return deserialize_session_row(row)
 
     def save_session(
         self, session: AgentSession, *, extra_secrets: tuple[str, ...] = ()
@@ -459,3 +406,190 @@ class SQLiteRunStore:
                     "arguments": json.loads(row["arguments_json"]),
                     "status": new_status,
                 }
+
+    def acquire_run_lease(
+        self, run_id: str, *, owner: str, lease_seconds: int = 90
+    ) -> bool:
+        """Atomically claim a short execution lease on an active run row."""
+        now = datetime.now(timezone.utc)
+        expires_at = (now + timedelta(seconds=lease_seconds)).isoformat()
+        now_iso = now.isoformat()
+        claimable = (
+            AgentState.PENDING.value,
+            AgentState.PLANNING.value,
+            AgentState.EXECUTING.value,
+        )
+        placeholders = ",".join("?" for _ in claimable)
+        with self._lock:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    f"""
+                    UPDATE runs
+                    SET lease_owner = ?, lease_expires_at = ?
+                    WHERE run_id = ?
+                      AND status IN ({placeholders})
+                      AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+                    """,
+                    (owner, expires_at, run_id, *claimable, now_iso),
+                )
+                return cursor.rowcount == 1
+
+    def release_run_lease(self, run_id: str, *, owner: str) -> None:
+        """Release an active run lease held by owner."""
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET lease_owner = NULL, lease_expires_at = NULL
+                    WHERE run_id = ? AND lease_owner = ?
+                    """,
+                    (run_id, owner),
+                )
+
+
+def _scrub_json_payload(value: Any, extra_secrets: tuple[str, ...]) -> str:
+    return redact_secrets(json.dumps(value, default=str), extra_secrets=extra_secrets)
+
+
+def _scrub_optional_text(value: str | None, extra_secrets: tuple[str, ...]) -> str | None:
+    return None if value is None else redact_secrets(value, extra_secrets=extra_secrets)
+
+
+def serialize_session_fields(
+    session: AgentSession, *, extra_secrets: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """Serialize an AgentSession into redacted, DB-ready primitive columns."""
+    return {
+        "run_id": session.run_id,
+        "objective": _scrub_optional_text(session.objective, extra_secrets),
+        "workspace_root": session.workspace_root,
+        "status": session.status.value,
+        "plan_json": (
+            _scrub_json_payload(session.plan.model_dump(mode="json"), extra_secrets)
+            if session.plan
+            else None
+        ),
+        "final_summary": _scrub_optional_text(session.final_summary, extra_secrets),
+        "steps_executed": session.steps_executed,
+        "retries_used": session.retries_used,
+        "planning_failures": session.planning_failures,
+        "max_steps": session.max_steps,
+        "max_retries": session.max_retries,
+        "max_consecutive_planning_failures": session.max_consecutive_planning_failures,
+        "execution_log_json": _scrub_json_payload(
+            [e.model_dump(mode="json") for e in session.execution_log], extra_secrets
+        ),
+        "modified_files_json": _scrub_json_payload(session.modified_files, extra_secrets),
+        "verification_results_json": _scrub_json_payload(
+            [v.model_dump(mode="json") for v in session.verification_results], extra_secrets
+        ),
+        "verified": bool(session.verified),
+        "pending_approval_json": (
+            _scrub_json_payload(session.pending_approval, extra_secrets)
+            if session.pending_approval is not None
+            else None
+        ),
+        "pending_call_json": (
+            _scrub_json_payload(session.pending_call.model_dump(mode="json"), extra_secrets)
+            if session.pending_call is not None
+            else None
+        ),
+        "pending_remaining_calls_json": _scrub_json_payload(
+            [c.model_dump(mode="json") for c in session.pending_remaining_calls], extra_secrets
+        ),
+        "pending_observations_json": _scrub_json_payload(
+            [o.model_dump(mode="json") for o in session.pending_observations], extra_secrets
+        ),
+        "history_json": _scrub_json_payload(
+            [m.model_dump(mode="json") for m in session.history], extra_secrets
+        ),
+        "file_expectations_json": _scrub_json_payload(
+            [f.model_dump(mode="json") for f in session.file_expectations], extra_secrets
+        ),
+        "consumed_approval_ids_json": json.dumps(sorted(session.consumed_approval_ids)),
+        "completed_mutations_json": json.dumps(sorted(session.completed_mutations)),
+        "context_json": _scrub_json_payload(
+            session.context_manager.model_dump(mode="json"), extra_secrets
+        ),
+        "stop_reason": _scrub_optional_text(session.stop_reason, extra_secrets),
+        "error": _scrub_optional_text(session.error, extra_secrets),
+        "created_at": session.created_at,
+        "updated_at": session.updated_at,
+    }
+
+
+def deserialize_session_row(row: sqlite3.Row | Mapping[str, Any]) -> AgentSession:
+    """Reconstruct an AgentSession from a SQLite or PostgreSQL row."""
+    plan_raw = json.loads(row["plan_json"]) if row["plan_json"] else None
+    pending_approval = (
+        json.loads(row["pending_approval_json"]) if row["pending_approval_json"] else None
+    )
+    pending_call_raw = (
+        json.loads(row["pending_call_json"]) if row["pending_call_json"] else None
+    )
+    created_raw = row["created_at"]
+    updated_raw = row["updated_at"]
+    created_at = (
+        created_raw
+        if isinstance(created_raw, datetime)
+        else datetime.fromisoformat(str(created_raw))
+    )
+    updated_at = (
+        updated_raw
+        if isinstance(updated_raw, datetime)
+        else datetime.fromisoformat(str(updated_raw))
+    )
+    return AgentSession(
+        run_id=row["run_id"],
+        objective=row["objective"],
+        workspace_root=row["workspace_root"],
+        status=AgentState(row["status"]),
+        plan=ExecutionPlan.model_validate(plan_raw) if plan_raw else None,
+        final_summary=row["final_summary"],
+        steps_executed=row["steps_executed"],
+        retries_used=row["retries_used"],
+        planning_failures=row["planning_failures"],
+        max_steps=row["max_steps"],
+        max_retries=row["max_retries"],
+        max_consecutive_planning_failures=row["max_consecutive_planning_failures"],
+        execution_log=[
+            ExecutionLogEntry.model_validate(item)
+            for item in json.loads(row["execution_log_json"])
+        ],
+        modified_files=json.loads(row["modified_files_json"]),
+        verification_results=[
+            VerificationResult.model_validate(item)
+            for item in json.loads(row["verification_results_json"])
+        ],
+        verified=bool(row["verified"]),
+        pending_approval=pending_approval,
+        pending_call=(
+            PlannedToolCall.model_validate(pending_call_raw) if pending_call_raw else None
+        ),
+        pending_remaining_calls=[
+            PlannedToolCall.model_validate(item)
+            for item in json.loads(row["pending_remaining_calls_json"])
+        ],
+        pending_observations=[
+            ToolObservation.model_validate(item)
+            for item in json.loads(row["pending_observations_json"])
+        ],
+        history=[
+            ConversationMessage.model_validate(item)
+            for item in json.loads(row["history_json"])
+        ],
+        file_expectations=[
+            FileExpectation.model_validate(item)
+            for item in json.loads(row["file_expectations_json"])
+        ],
+        consumed_approval_ids=set(json.loads(row["consumed_approval_ids_json"])),
+        completed_mutations=set(json.loads(row["completed_mutations_json"])),
+        context_manager=ContextManager.model_validate(
+            json.loads(row["context_json"]) if row["context_json"] else {}
+        ),
+        stop_reason=row["stop_reason"],
+        error=row["error"],
+        created_at=created_at,
+        updated_at=updated_at,
+    )
