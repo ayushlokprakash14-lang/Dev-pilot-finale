@@ -1,25 +1,36 @@
 """FastAPI application entrypoint for DevPilot."""
 
-import logging
 from datetime import datetime, timezone
+import logging
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.agent import AgentOrchestrator, AgentRunResult
+from app.agent import AgentOrchestrator, AgentRunResult, RunManager
 from app.config import Settings, get_settings
-from app.models.common import AgentRunRequest, ErrorDetail, ErrorResponse, HealthResponse
+from app.models.common import (
+    AgentRunRequest,
+    ApprovalDecisionRequest,
+    ErrorDetail,
+    ErrorResponse,
+    HealthResponse,
+    SystemInfoResponse,
+)
 from app.models.errors import DevPilotError
 from app.security import SecurityPolicy, WorkspaceGuard
-from app.tools import create_default_tool_registry
+from app.tools import ToolRegistry, create_default_tool_registry
 
 logger = logging.getLogger("devpilot.api")
+
+_FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 
 def _configure_logging(log_level: str) -> None:
@@ -55,6 +66,19 @@ def _build_error_response(
     return JSONResponse(status_code=status_code, content=payload.model_dump(mode="json"))
 
 
+def _build_workspace_context(
+    settings: Settings,
+) -> tuple[WorkspaceGuard, SecurityPolicy, ToolRegistry]:
+    """Create workspace security and tool registry context from settings."""
+    guard = WorkspaceGuard(settings.workspace_root)
+    policy = SecurityPolicy(
+        workspace_guard=guard,
+        require_approval_for_risky_ops=settings.require_approval_for_risky_ops,
+    )
+    registry = create_default_tool_registry(policy)
+    return guard, policy, registry
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Application factory creating a configured FastAPI instance."""
     resolved_settings = settings or get_settings()
@@ -68,6 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url="/redoc" if resolved_settings.environment != "production" else None,
     )
     application.state.settings = resolved_settings
+    application.state.run_manager = RunManager()
 
     application.add_middleware(
         CORSMiddleware,
@@ -76,6 +101,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    if _FRONTEND_DIR.exists() and _FRONTEND_DIR.is_dir():
+        application.mount(
+            "/static",
+            StaticFiles(directory=str(_FRONTEND_DIR)),
+            name="static",
+        )
 
     @application.middleware("http")
     async def attach_request_id(request: Request, call_next: Any) -> Any:
@@ -140,6 +172,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             message="An unexpected internal error occurred.",
         )
 
+    @application.get("/", include_in_schema=False)
+    async def serve_frontend() -> Any:
+        """Serve the DevPilot web interface."""
+        index_path = _FRONTEND_DIR / "index.html"
+        if not index_path.exists():
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"code": "FRONTEND_NOT_FOUND", "message": "UI assets missing."}},
+            )
+        return FileResponse(path=index_path, media_type="text/html")
+
     @application.get("/health", response_model=HealthResponse, tags=["system"])
     async def health_check() -> HealthResponse:
         """Return non-sensitive service health and configuration readiness."""
@@ -153,20 +196,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             timestamp=datetime.now(timezone.utc),
         )
 
-    @application.post(
-        f"{resolved_settings.api_prefix if hasattr(resolved_settings, 'api_prefix') else '/api/v1'}/agent/run",
-        response_model=AgentRunResult,
-        tags=["agent"],
-    )
-    async def run_agent(payload: AgentRunRequest) -> AgentRunResult:
-        """Run the autonomous DevPilot agent against the configured workspace."""
+    @application.get("/api/v1/system/info", response_model=SystemInfoResponse, tags=["system"])
+    async def system_info() -> SystemInfoResponse:
+        """Return non-sensitive runtime configuration, workspace info, and tool catalog."""
         current_settings: Settings = application.state.settings
-        guard = WorkspaceGuard(current_settings.workspace_root)
-        policy = SecurityPolicy(
-            workspace_guard=guard,
+        _, _, registry = _build_workspace_context(current_settings)
+        return SystemInfoResponse(
+            app_name=current_settings.app_name,
+            app_version=current_settings.app_version,
+            environment=current_settings.environment,
+            gemini_configured=current_settings.is_gemini_configured,
+            gemini_model=current_settings.gemini_model,
+            workspace_root=str(current_settings.workspace_root),
+            max_agent_steps=current_settings.max_agent_steps,
+            max_retries=current_settings.max_retries,
             require_approval_for_risky_ops=current_settings.require_approval_for_risky_ops,
+            tools=[tool.model_dump(mode="json") for tool in registry.list_metadata()],
         )
-        registry = create_default_tool_registry(policy)
+
+    @application.get("/api/v1/workspace/files", tags=["workspace"])
+    async def list_workspace_files(
+        directory: str = Query(default="."),
+    ) -> dict[str, Any]:
+        """List files inside the configured workspace via SecurityPolicy and ToolRegistry."""
+        current_settings: Settings = application.state.settings
+        _, policy, registry = _build_workspace_context(current_settings)
+        return registry.execute(
+            "list_files",
+            {"directory": directory, "recursive": True, "max_entries": 250},
+            security_policy=policy,
+        )
+
+    @application.get("/api/v1/workspace/file", tags=["workspace"])
+    async def read_workspace_file(
+        path: str = Query(..., min_length=1),
+        start_line: int = Query(default=1, ge=1),
+        end_line: int | None = Query(default=None, ge=1),
+    ) -> dict[str, Any]:
+        """Read a workspace file via SecurityPolicy and ToolRegistry."""
+        current_settings: Settings = application.state.settings
+        _, policy, registry = _build_workspace_context(current_settings)
+        args: dict[str, Any] = {"path": path, "start_line": start_line}
+        if end_line is not None:
+            args["end_line"] = end_line
+        return registry.execute("read_file", args, security_policy=policy)
+
+    @application.post("/api/v1/agent/run", response_model=AgentRunResult, tags=["agent"])
+    async def run_agent(payload: AgentRunRequest) -> AgentRunResult:
+        """Run the autonomous DevPilot agent synchronously and return the full result."""
+        current_settings: Settings = application.state.settings
+        _, policy, registry = _build_workspace_context(current_settings)
         planner_factory = getattr(application.state, "planner_factory", None)
         planner = planner_factory(current_settings) if callable(planner_factory) else None
         orchestrator = AgentOrchestrator(
@@ -176,6 +255,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             planner=planner,
         )
         return orchestrator.run(payload.objective)
+
+    @application.post(
+        "/api/v1/agent/runs",
+        response_model=AgentRunResult,
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["agent"],
+    )
+    async def start_agent_run(payload: AgentRunRequest) -> AgentRunResult:
+        """Start an asynchronous agent run for live progress tracking and approvals."""
+        current_settings: Settings = application.state.settings
+        run_manager: RunManager = application.state.run_manager
+        planner_factory = getattr(application.state, "planner_factory", None)
+        return run_manager.start_run(
+            payload.objective,
+            settings=current_settings,
+            planner_factory=planner_factory,
+        )
+
+    @application.get("/api/v1/agent/runs", response_model=list[AgentRunResult], tags=["agent"])
+    async def list_agent_runs() -> list[AgentRunResult]:
+        """List recent agent runs and their statuses."""
+        run_manager: RunManager = application.state.run_manager
+        return run_manager.list_runs()
+
+    @application.get(
+        "/api/v1/agent/runs/{run_id}",
+        response_model=AgentRunResult,
+        tags=["agent"],
+    )
+    async def get_agent_run(run_id: str) -> AgentRunResult:
+        """Retrieve the live state, execution log, and verification status of a run."""
+        run_manager: RunManager = application.state.run_manager
+        return run_manager.get_run(run_id)
+
+    @application.post(
+        "/api/v1/agent/runs/{run_id}/approval",
+        response_model=AgentRunResult,
+        tags=["agent"],
+    )
+    async def submit_agent_approval(
+        run_id: str, payload: ApprovalDecisionRequest
+    ) -> AgentRunResult:
+        """Approve or reject a pending high-risk operation and resume/halt safely."""
+        run_manager: RunManager = application.state.run_manager
+        return run_manager.submit_approval(
+            run_id,
+            approval_id=payload.approval_id,
+            decision=payload.decision,
+            reason=payload.reason,
+        )
 
     return application
 

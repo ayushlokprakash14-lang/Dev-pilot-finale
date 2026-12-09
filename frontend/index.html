@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DevPilot — Autonomous Engineering Agent</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">DP</span>
+          <div>
+            <h1 class="brand-title">DevPilot</h1>
+            <p class="brand-subtitle">Autonomous Software Engineering &amp; Delivery Console</p>
+          </div>
+        </div>
+
+        <dl class="system-pills" aria-label="System Status">
+          <div class="pill">
+            <dt>Backend</dt>
+            <dd id="health-status" class="status-text">Checking...</dd>
+          </div>
+          <div class="pill">
+            <dt>Gemini</dt>
+            <dd id="gemini-status" class="status-text">Checking...</dd>
+          </div>
+          <div class="pill">
+            <dt>Approval Gate</dt>
+            <dd id="approval-policy-status" class="status-text">—</dd>
+          </div>
+          <div class="pill">
+            <dt>Limits</dt>
+            <dd id="limits-status" class="status-text">—</dd>
+          </div>
+        </dl>
+      </div>
+
+      <div class="workspace-bar">
+        <div class="workspace-meta">
+          <span class="workspace-label">Configured Workspace:</span>
+          <code id="workspace-path" class="workspace-path">Loading...</code>
+        </div>
+        <button type="button" id="refresh-workspace-btn" class="btn btn-secondary btn-sm">
+          Refresh Workspace
+        </button>
+      </div>
+    </header>
+
+    <main id="main-content" class="layout">
+      <section class="column column-primary" aria-label="Task Execution and Live Trace">
+        <section class="card" aria-labelledby="task-heading">
+          <div class="card-header">
+            <h2 id="task-heading">Engineering Objective</h2>
+            <span id="run-id-label" class="mono-muted" hidden></span>
+          </div>
+
+          <form id="task-form" novalidate>
+            <label for="objective-input" class="field-label">
+              Describe what DevPilot should inspect, build, or update inside the workspace
+            </label>
+            <textarea
+              id="objective-input"
+              name="objective"
+              rows="3"
+              maxlength="4000"
+              placeholder="Example: Inspect the project structure and create NOTES.md summarizing the backend modules."
+              required
+            ></textarea>
+
+            <div class="presets-row" aria-label="Example objectives">
+              <span class="presets-label">Examples:</span>
+              <button
+                type="button"
+                class="preset-chip"
+                data-objective="Inspect the workspace files and summarize the project structure in ARCHITECTURE_SUMMARY.md."
+              >
+                Inspect &amp; Summarize
+              </button>
+              <button
+                type="button"
+                class="preset-chip"
+                data-objective="Create a scratchpad file temp_notes.txt and then remove it if requested."
+              >
+                File Creation
+              </button>
+              <button
+                type="button"
+                class="preset-chip"
+                data-objective="Delete the temporary file temp_notes.txt from the workspace."
+              >
+                High-Risk Delete (Approval)
+              </button>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" id="run-btn" class="btn btn-primary">
+                Run Task
+              </button>
+              <span class="hint-text">Shortcut: Ctrl+Enter</span>
+            </div>
+          </form>
+
+          <div
+            id="error-banner"
+            class="alert alert-error"
+            role="alert"
+            aria-live="assertive"
+            hidden
+          ></div>
+        </section>
+
+        <section
+          id="approval-panel"
+          class="card card-approval"
+          role="region"
+          aria-labelledby="approval-heading"
+          aria-live="assertive"
+          hidden
+        >
+          <div class="card-header">
+            <h2 id="approval-heading">Authorization Required</h2>
+            <span id="approval-risk-badge" class="badge badge-warning">HIGH RISK</span>
+          </div>
+          <p id="approval-message" class="approval-message"></p>
+
+          <dl class="kv-grid">
+            <div>
+              <dt>Requested Tool</dt>
+              <dd><code id="approval-tool-name"></code></dd>
+            </div>
+            <div>
+              <dt>Approval ID</dt>
+              <dd><code id="approval-id-value"></code></dd>
+            </div>
+          </dl>
+
+          <div class="code-block-wrapper">
+            <span class="field-label">Validated Arguments</span>
+            <pre id="approval-args-pre" class="code-block"></pre>
+          </div>
+
+          <label for="approval-reason-input" class="field-label">
+            Decision Note (optional)
+          </label>
+          <input
+            type="text"
+            id="approval-reason-input"
+            class="text-input"
+            maxlength="500"
+            placeholder="Optional note recorded in the execution audit log"
+          />
+
+          <div class="form-actions">
+            <button type="button" id="approve-btn" class="btn btn-approve">
+              Approve &amp; Continue
+            </button>
+            <button type="button" id="reject-btn" class="btn btn-danger">
+              Reject Operation
+            </button>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="status-heading">
+          <div class="card-header">
+            <h2 id="status-heading">Execution Overview</h2>
+            <span
+              id="run-status-badge"
+              class="badge badge-neutral"
+              role="status"
+              aria-live="polite"
+            >
+              IDLE
+            </span>
+          </div>
+
+          <dl class="metrics-grid">
+            <div class="metric-box">
+              <dt>Agent State</dt>
+              <dd id="metric-state">Idle</dd>
+            </div>
+            <div class="metric-box">
+              <dt>Steps Executed</dt>
+              <dd id="metric-steps">0</dd>
+            </div>
+            <div class="metric-box">
+              <dt>Retries Used</dt>
+              <dd id="metric-retries">0</dd>
+            </div>
+            <div class="metric-box">
+              <dt>Disk Verification</dt>
+              <dd id="metric-verified">Not Run</dd>
+            </div>
+          </dl>
+
+          <div id="final-summary-box" class="summary-box" hidden>
+            <h3 class="subheading">Agent Summary</h3>
+            <p id="final-summary-text" class="summary-text"></p>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="plan-heading">
+          <div class="card-header">
+            <h2 id="plan-heading">1. Planned Steps</h2>
+            <span id="plan-badge" class="badge badge-neutral">None</span>
+          </div>
+          <p id="plan-summary" class="muted-text">
+            Submit an objective to generate a structured execution plan.
+          </p>
+          <ol id="plan-steps-list" class="plan-list"></ol>
+        </section>
+
+        <section class="card" aria-labelledby="trace-heading">
+          <div class="card-header">
+            <h2 id="trace-heading">2. Executed Actions &amp; Tool Trace</h2>
+            <span id="trace-count-badge" class="badge badge-neutral">0 entries</span>
+          </div>
+          <p id="trace-empty" class="muted-text">
+            No actions executed yet. Step-by-step tool calls, arguments, results, and errors will appear here.
+          </p>
+          <ol id="execution-log-list" class="trace-list"></ol>
+        </section>
+
+        <section class="card" aria-labelledby="verification-heading">
+          <div class="card-header">
+            <h2 id="verification-heading">3. Workspace Verification (Disk State)</h2>
+            <span id="verification-badge" class="badge badge-neutral">Pending</span>
+          </div>
+          <p id="verification-summary" class="muted-text">
+            Verification checks actual files on disk inside the configured workspace before reporting completion.
+          </p>
+          <ul id="verification-evidence-list" class="evidence-list"></ul>
+        </section>
+      </section>
+
+      <aside class="column column-secondary" aria-label="Modified Files and Workspace Browser">
+        <section class="card" aria-labelledby="modified-files-heading">
+          <div class="card-header">
+            <h2 id="modified-files-heading">Modified Files</h2>
+            <span id="modified-count-badge" class="badge badge-neutral">0</span>
+          </div>
+          <p id="modified-empty" class="muted-text">
+            No workspace files modified in the current run.
+          </p>
+          <ul id="modified-files-list" class="file-list"></ul>
+        </section>
+
+        <section class="card" aria-labelledby="workspace-files-heading">
+          <div class="card-header">
+            <h2 id="workspace-files-heading">Workspace Explorer</h2>
+            <span id="workspace-count-badge" class="badge badge-neutral">0</span>
+          </div>
+          <p class="muted-text">
+            Select a file to inspect its live contents on disk (protected files such as <code>.env</code> and <code>.git</code> are blocked by SecurityPolicy).
+          </p>
+          <ul id="workspace-files-list" class="file-list file-list-scroll"></ul>
+        </section>
+
+        <section class="card" aria-labelledby="preview-heading">
+          <div class="card-header">
+            <h2 id="preview-heading">File Preview</h2>
+            <code id="preview-file-path" class="mono-muted">None selected</code>
+          </div>
+          <pre id="file-preview-content" class="code-block code-block-tall">Select a workspace file to inspect its contents.</pre>
+        </section>
+      </aside>
+    </main>
+
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>

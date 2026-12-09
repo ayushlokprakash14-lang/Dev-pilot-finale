@@ -12,14 +12,17 @@ from app.agent.llm import (
 from app.agent.orchestrator import (
     AgentOrchestrator,
     AgentRunResult,
+    AgentSession,
     AgentState,
     ExecutionLogEntry,
 )
+from app.agent.session import RunManager
 
 __all__ = [
     "AgentOrchestrator",
     "AgentPlanner",
     "AgentRunResult",
+    "AgentSession",
     "AgentState",
     "ConversationMessage",
     "ExecutionLogEntry",
@@ -27,5 +30,6 @@ __all__ = [
     "GeminiPlanner",
     "PlannedToolCall",
     "PlannerTurn",
+    "RunManager",
     "ToolObservation",
 ]

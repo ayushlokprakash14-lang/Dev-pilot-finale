@@ -307,9 +307,54 @@ class EditFileTool(WorkspaceTool):
         }
 
 
+class DeleteFileInput(BaseModel):
+    """Arguments for deleting an existing regular file inside the workspace."""
+
+    path: str = Field(min_length=1, description="Relative path to the file to delete.")
+
+
+class DeleteFileTool(WorkspaceTool):
+    """Delete an existing regular file inside the workspace (HIGH risk; gated on approval)."""
+
+    name = "delete_file"
+    description = (
+        "Delete an existing regular file inside the workspace. "
+        "High-risk operation requiring explicit user approval."
+    )
+    risk_level = RiskLevel.HIGH
+    input_schema = DeleteFileInput
+
+    def execute_with_policy(
+        self, args: BaseModel, security_policy: SecurityPolicy
+    ) -> dict[str, Any]:
+        validated = DeleteFileInput.model_validate(args)
+        target_path = self._resolve_path(validated.path, security_policy)
+
+        if not target_path.exists():
+            raise ToolExecutionError(
+                f"File does not exist: {validated.path}",
+                details={"path": validated.path},
+            )
+        if not target_path.is_file():
+            raise ToolExecutionError(
+                f"Path is not a regular file: {validated.path}",
+                details={"path": validated.path},
+            )
+
+        rel_path = security_policy.workspace_guard.relative_posix(target_path)
+        target_path.unlink()
+        return {"path": rel_path, "deleted": True}
+
+
 def create_default_tool_registry(security_policy: SecurityPolicy) -> ToolRegistry:
     """Create a ToolRegistry populated with standard workspace tools."""
     registry = ToolRegistry(security_policy=security_policy)
-    for tool_cls in (ListFilesTool, ReadFileTool, CreateFileTool, EditFileTool):
+    for tool_cls in (
+        ListFilesTool,
+        ReadFileTool,
+        CreateFileTool,
+        EditFileTool,
+        DeleteFileTool,
+    ):
         registry.register(tool_cls(security_policy))
     return registry

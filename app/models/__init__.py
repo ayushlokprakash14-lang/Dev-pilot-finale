@@ -1,6 +1,13 @@
 """Shared domain models, API schemas, and structured exceptions."""
 
-from app.models.common import AgentRunRequest, ErrorDetail, ErrorResponse, HealthResponse
+from app.models.common import (
+    AgentRunRequest,
+    ApprovalDecisionRequest,
+    ErrorDetail,
+    ErrorResponse,
+    HealthResponse,
+    SystemInfoResponse,
+)
 from app.models.errors import (
     ApprovalRequiredError,
     ConfigurationError,
@@ -15,6 +22,7 @@ from app.models.errors import (
 
 __all__ = [
     "AgentRunRequest",
+    "ApprovalDecisionRequest",
     "ApprovalRequiredError",
     "ConfigurationError",
     "DevPilotError",
@@ -23,6 +31,7 @@ __all__ = [
     "HealthResponse",
     "PlannerError",
     "SecurityViolationError",
+    "SystemInfoResponse",
     "ToolExecutionError",
     "ToolNotFoundError",
     "ToolValidationError",

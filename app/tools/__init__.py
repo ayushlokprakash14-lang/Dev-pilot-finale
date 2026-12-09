@@ -3,6 +3,7 @@
 from app.tools.registry import BaseTool, ToolMetadata, ToolRegistry
 from app.tools.workspace import (
     CreateFileTool,
+    DeleteFileTool,
     EditFileTool,
     ListFilesTool,
     ReadFileTool,
@@ -13,6 +14,7 @@ from app.tools.workspace import (
 __all__ = [
     "BaseTool",
     "CreateFileTool",
+    "DeleteFileTool",
     "EditFileTool",
     "ListFilesTool",
     "ReadFileTool",

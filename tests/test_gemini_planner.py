@@ -97,7 +97,13 @@ def test_gemini_planner_create_plan_and_next_turn(tmp_path) -> None:
     assert isinstance(turn1_config, types.GenerateContentConfig)
     assert turn1_config.tools is not None
     declared_names = [fn.name for fn in turn1_config.tools[0].function_declarations]
-    assert set(declared_names) == {"list_files", "read_file", "create_file", "edit_file"}
+    assert set(declared_names) == {
+        "list_files",
+        "read_file",
+        "create_file",
+        "edit_file",
+        "delete_file",
+    }
 
     history.append(
         ConversationMessage(

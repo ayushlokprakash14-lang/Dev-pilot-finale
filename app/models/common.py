@@ -1,7 +1,7 @@
 """Common API response and structured error schemas."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -49,3 +49,26 @@ class AgentRunRequest(BaseModel):
         if not stripped:
             raise ValueError("Objective must not be blank.")
         return stripped
+
+
+class ApprovalDecisionRequest(BaseModel):
+    """User authorization decision for an awaiting-approval tool execution."""
+
+    approval_id: str = Field(min_length=1, max_length=128)
+    decision: Literal["approve", "reject"]
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class SystemInfoResponse(BaseModel):
+    """Non-sensitive backend configuration and workspace metadata for the UI."""
+
+    app_name: str
+    app_version: str
+    environment: str
+    gemini_configured: bool
+    gemini_model: str
+    workspace_root: str
+    max_agent_steps: int
+    max_retries: int
+    require_approval_for_risky_ops: bool
+    tools: list[dict[str, Any]] = Field(default_factory=list)
