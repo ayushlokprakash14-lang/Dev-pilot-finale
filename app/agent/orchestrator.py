@@ -3,6 +3,8 @@
 from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import StrEnum
+import hashlib
+import json
 import logging
 from typing import Any, Literal
 from uuid import uuid4
@@ -38,6 +40,7 @@ from app.verification import (
 logger = logging.getLogger("devpilot.agent")
 
 ApprovalHandler = Callable[[str, dict[str, Any]], bool]
+_MUTATING_TOOL_NAMES: frozenset[str] = frozenset({"create_file", "edit_file", "delete_file"})
 
 
 class AgentState(StrEnum):
@@ -50,6 +53,7 @@ class AgentState(StrEnum):
     VERIFYING = "verifying"
     COMPLETED = "completed"
     FAILED = "failed"
+    INTERRUPTED = "interrupted"
 
 
 class ExecutionLogEntry(BaseModel):
@@ -73,6 +77,11 @@ class AgentRunResult(BaseModel):
     final_summary: str | None = None
     steps_executed: int = Field(default=0, ge=0)
     retries_used: int = Field(default=0, ge=0)
+    planning_failures: int = Field(default=0, ge=0)
+    max_steps: int = Field(default=30, ge=1)
+    max_retries: int = Field(default=3, ge=0)
+    max_consecutive_planning_failures: int = Field(default=2, ge=1)
+    remaining_steps: int = Field(default=30, ge=0)
     execution_log: list[ExecutionLogEntry] = Field(default_factory=list)
     modified_files: list[str] = Field(default_factory=list)
     verification_results: list[VerificationResult] = Field(default_factory=list)
@@ -84,7 +93,7 @@ class AgentRunResult(BaseModel):
 
 
 class AgentSession(BaseModel):
-    """Mutable checkpoint capturing state for live tracking and approval continuation."""
+    """Mutable checkpoint capturing state for live tracking, persistence, and resume."""
 
     run_id: str = Field(default_factory=lambda: uuid4().hex)
     objective: str
@@ -93,6 +102,10 @@ class AgentSession(BaseModel):
     history: list[ConversationMessage] = Field(default_factory=list)
     steps_executed: int = Field(default=0, ge=0)
     retries_used: int = Field(default=0, ge=0)
+    planning_failures: int = Field(default=0, ge=0)
+    max_steps: int = Field(default=30, ge=1)
+    max_retries: int = Field(default=3, ge=0)
+    max_consecutive_planning_failures: int = Field(default=2, ge=1)
     execution_log: list[ExecutionLogEntry] = Field(default_factory=list)
     modified_files: list[str] = Field(default_factory=list)
     file_expectations: list[FileExpectation] = Field(default_factory=list)
@@ -102,6 +115,8 @@ class AgentSession(BaseModel):
     pending_call: PlannedToolCall | None = None
     pending_remaining_calls: list[PlannedToolCall] = Field(default_factory=list)
     pending_observations: list[ToolObservation] = Field(default_factory=list)
+    consumed_approval_ids: set[str] = Field(default_factory=set)
+    completed_mutations: set[str] = Field(default_factory=set)
     final_summary: str | None = None
     error: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -117,6 +132,11 @@ class AgentSession(BaseModel):
             final_summary=self.final_summary,
             steps_executed=self.steps_executed,
             retries_used=self.retries_used,
+            planning_failures=self.planning_failures,
+            max_steps=self.max_steps,
+            max_retries=self.max_retries,
+            max_consecutive_planning_failures=self.max_consecutive_planning_failures,
+            remaining_steps=max(0, self.max_steps - self.steps_executed),
             execution_log=[entry.model_copy(deep=True) for entry in self.execution_log],
             modified_files=list(self.modified_files),
             verification_results=[
@@ -154,6 +174,7 @@ class AgentOrchestrator:
         self.approval_handler = approval_handler
         self.max_steps = settings.max_agent_steps
         self.max_retries = settings.max_retries
+        self.max_consecutive_planning_failures = settings.max_consecutive_planning_failures
         self._secret_tuple: tuple[str, ...] = (
             (settings.gemini_api_key.get_secret_value(),)
             if settings.is_gemini_configured and settings.gemini_api_key
@@ -232,22 +253,57 @@ class AgentOrchestrator:
         state: AgentState,
         on_update: SessionUpdateCallback | None = None,
     ) -> Any:
-        """Run a planner call with bounded retries on PlannerError."""
+        """Run a planner call with transient/permanent classification and bounded retries."""
         while True:
             try:
-                return operation()
+                result = operation()
+                session.planning_failures = 0
+                return result
             except PlannerError as exc:
-                if session.retries_used >= self.max_retries:
+                if not exc.retryable or session.retries_used >= session.max_retries:
                     self._record_log(
                         session,
                         step=step,
                         state=AgentState.FAILED,
                         action=action_name,
                         status="failed",
-                        details={"error": exc.message, "retries_used": session.retries_used},
+                        details={
+                            "error_code": exc.error_code,
+                            "error": exc.message,
+                            "retryable": exc.retryable,
+                            "retries_used": session.retries_used,
+                            "planning_failures": session.planning_failures,
+                        },
                         on_update=on_update,
                     )
                     raise
+
+                session.planning_failures += 1
+                if session.planning_failures >= session.max_consecutive_planning_failures:
+                    limit_msg = (
+                        "Exceeded maximum consecutive planning failures "
+                        f"({session.max_consecutive_planning_failures}). Last error: {exc.message}"
+                    )
+                    self._record_log(
+                        session,
+                        step=step,
+                        state=AgentState.FAILED,
+                        action=action_name,
+                        status="failed",
+                        details={
+                            "error_code": "PLANNING_FAILURE_LIMIT",
+                            "error": limit_msg,
+                            "retries_used": session.retries_used,
+                            "planning_failures": session.planning_failures,
+                        },
+                        on_update=on_update,
+                    )
+                    raise PlannerError(
+                        limit_msg,
+                        retryable=False,
+                        error_code="PLANNING_FAILURE_LIMIT",
+                    ) from exc
+
                 session.retries_used += 1
                 self._record_log(
                     session,
@@ -255,28 +311,55 @@ class AgentOrchestrator:
                     state=state,
                     action=action_name,
                     status="retrying",
-                    details={"error": exc.message, "retry_attempt": session.retries_used},
+                    details={
+                        "error_code": exc.error_code,
+                        "error": exc.message,
+                        "retry_attempt": session.retries_used,
+                        "planning_failures": session.planning_failures,
+                    },
                     on_update=on_update,
                 )
+
+    @staticmethod
+    def _mutation_key(tool_name: str, arguments: dict[str, Any], rel_path: str | None = None) -> str:
+        target_path = rel_path or str(arguments.get("path", "")).strip()
+        canonical_args = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+        return f"{target_path}|{tool_name}|{canonical_args}"
 
     def _record_file_mutation(
         self, session: AgentSession, call: PlannedToolCall, output: dict[str, Any]
     ) -> None:
-        """Track modified workspace files and disk verification expectations."""
+        """Track modified workspace files, duplicate guards, and disk verification expectations."""
         rel_path = output.get("path")
         if not isinstance(rel_path, str):
             return
 
-        if call.name in {"create_file", "edit_file", "delete_file"}:
+        if call.name in _MUTATING_TOOL_NAMES:
             if rel_path not in session.modified_files:
                 session.modified_files.append(rel_path)
 
+            # Invalidate prior mutation signatures for this path, then record the latest one.
+            prefix = f"{rel_path}|"
+            session.completed_mutations = {
+                entry for entry in session.completed_mutations if not entry.startswith(prefix)
+            }
+            session.completed_mutations.add(
+                self._mutation_key(call.name, call.arguments, rel_path=rel_path)
+            )
+
         if call.name == "create_file":
+            raw_content = call.arguments.get("content")
+            expected_sha256 = (
+                hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
+                if isinstance(raw_content, str)
+                else None
+            )
             session.file_expectations.append(
                 FileExpectation(
                     path=rel_path,
                     action="create_file",
                     expected_min_bytes=output.get("bytes_written"),
+                    expected_sha256=expected_sha256,
                 )
             )
         elif call.name == "edit_file":
@@ -308,7 +391,38 @@ class AgentOrchestrator:
         pre_approved: bool = False,
         on_update: SessionUpdateCallback | None = None,
     ) -> tuple[ToolObservation | None, dict[str, Any] | None]:
-        """Execute one tool call via SecurityPolicy and ToolRegistry."""
+        """Execute one tool call via duplicate guard, SecurityPolicy, and ToolRegistry."""
+        if call.name in _MUTATING_TOOL_NAMES:
+            mutation_key = self._mutation_key(call.name, call.arguments)
+            if mutation_key in session.completed_mutations:
+                msg = (
+                    f"Operation '{call.name}' with identical arguments has already completed "
+                    "for this file; skipping duplicate execution."
+                )
+                self._record_log(
+                    session,
+                    step=step,
+                    state=AgentState.EXECUTING,
+                    action=f"tool:{call.name}",
+                    status="skipped_duplicate",
+                    details={
+                        "arguments": call.arguments,
+                        "error_code": "DUPLICATE_OPERATION_PREVENTED",
+                        "message": msg,
+                    },
+                    on_update=on_update,
+                )
+                return (
+                    ToolObservation(
+                        tool_name=call.name,
+                        arguments=call.arguments,
+                        success=False,
+                        error_code="DUPLICATE_OPERATION_PREVENTED",
+                        error_message=msg,
+                    ),
+                    None,
+                )
+
         approved = pre_approved
         while True:
             try:
@@ -437,9 +551,9 @@ class AgentOrchestrator:
 
             if not observation.success:
                 session.retries_used += 1
-                if session.retries_used > self.max_retries:
+                if session.retries_used > session.max_retries:
                     err_msg = (
-                        f"Exceeded maximum retries ({self.max_retries}). "
+                        f"Exceeded maximum retries ({session.max_retries}). "
                         f"Last tool error: {observation.error_message}"
                     )
                     session.status = AgentState.FAILED
@@ -533,7 +647,7 @@ class AgentOrchestrator:
         session.status = AgentState.EXECUTING
         self._emit_update(session, on_update)
 
-        while session.steps_executed < self.max_steps:
+        while session.steps_executed < session.max_steps:
             session.steps_executed += 1
             try:
                 turn = self._call_with_retry(
@@ -582,14 +696,14 @@ class AgentOrchestrator:
                 return session
 
         session.status = AgentState.FAILED
-        session.error = f"Reached maximum agent step limit ({self.max_steps})."
+        session.error = f"Reached maximum agent step limit ({session.max_steps})."
         self._record_log(
             session,
             step=session.steps_executed,
             state=AgentState.FAILED,
             action="max_steps_reached",
             status="failed",
-            details={"max_steps": self.max_steps},
+            details={"max_steps": session.max_steps},
             on_update=on_update,
         )
         return session
@@ -680,6 +794,9 @@ class AgentOrchestrator:
         session = AgentSession(
             run_id=run_id or uuid4().hex,
             objective=cleaned_objective,
+            max_steps=self.max_steps,
+            max_retries=self.max_retries,
+            max_consecutive_planning_failures=self.max_consecutive_planning_failures,
         )
         return self.run_session(session, on_update=on_update)
 
@@ -693,6 +810,13 @@ class AgentOrchestrator:
         on_update: SessionUpdateCallback | None = None,
     ) -> AgentSession:
         """Resume or halt a paused session after explicit user approval or rejection."""
+        if approval_id in session.consumed_approval_ids:
+            raise DevPilotError(
+                "Approval token has already been used.",
+                error_code="APPROVAL_ALREADY_USED",
+                status_code=409,
+            )
+
         if session.status != AgentState.AWAITING_APPROVAL or session.pending_approval is None:
             raise DevPilotError(
                 "Run is not awaiting approval.",
@@ -715,6 +839,8 @@ class AgentOrchestrator:
                 error_code="INVALID_RUN_STATE",
                 status_code=409,
             )
+
+        session.consumed_approval_ids.add(approval_id)
 
         if decision == "reject":
             cleaned_reason = (reason or "").strip()

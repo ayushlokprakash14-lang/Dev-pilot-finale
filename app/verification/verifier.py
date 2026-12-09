@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from enum import StrEnum
+import hashlib
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -35,6 +36,7 @@ class FileExpectation(BaseModel):
     action: str  # "create_file" | "edit_file" | "delete_file"
     expected_substring: str | None = None
     expected_min_bytes: int | None = None
+    expected_sha256: str | None = None
 
 
 class BaseVerifier(ABC):
@@ -65,7 +67,7 @@ class WorkspaceFileVerifier(BaseVerifier):
                 check_name="workspace_file_verification",
                 status=VerificationStatus.FAILED,
                 summary="Configured workspace root does not exist or is not a directory.",
-                evidence=[f"Missing workspace_root: {root}"],
+                evidence=[f"Missing workspace root: {root.name or 'workspace'}"],
             )
 
         if not self.expectations:
@@ -123,6 +125,14 @@ class WorkspaceFileVerifier(BaseVerifier):
                     f"{rel_path}: expected at least {latest.expected_min_bytes} bytes, found {size_bytes}."
                 )
                 continue
+
+            if latest.expected_sha256 is not None:
+                actual_sha256 = hashlib.sha256(resolved.read_bytes()).hexdigest()
+                if actual_sha256 != latest.expected_sha256:
+                    failures.append(
+                        f"{rel_path}: file content on disk does not match created content."
+                    )
+                    continue
 
             required_substrings = edit_substrings_by_path.get(rel_path, [])
             missing_substrings = [s for s in required_substrings if s not in content]

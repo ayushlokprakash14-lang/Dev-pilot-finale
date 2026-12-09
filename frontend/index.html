@@ -191,10 +191,22 @@
               <dd id="metric-retries">0</dd>
             </div>
             <div class="metric-box">
+              <dt>Remaining Budget</dt>
+              <dd id="metric-remaining">—</dd>
+            </div>
+            <div class="metric-box">
               <dt>Disk Verification</dt>
               <dd id="metric-verified">Not Run</dd>
             </div>
           </dl>
+
+          <div class="progress-wrapper">
+            <div class="progress-header">
+              <label for="execution-progress" class="muted-text">Execution Progress</label>
+              <span id="progress-text" class="mono-muted">0%</span>
+            </div>
+            <progress id="execution-progress" class="progress-bar" max="30" value="0"></progress>
+          </div>
 
           <div id="final-summary-box" class="summary-box" hidden>
             <h3 class="subheading">Agent Summary</h3>
@@ -236,7 +248,18 @@
         </section>
       </section>
 
-      <aside class="column column-secondary" aria-label="Modified Files and Workspace Browser">
+      <aside class="column column-secondary" aria-label="Modified Files, Run History, and Workspace Browser">
+        <section class="card" aria-labelledby="recent-runs-heading">
+          <div class="card-header">
+            <h2 id="recent-runs-heading">Recent Runs</h2>
+            <span id="recent-runs-count" class="badge badge-neutral">0</span>
+          </div>
+          <p id="recent-runs-empty" class="muted-text">
+            No persisted runs recorded yet.
+          </p>
+          <ul id="recent-runs-list" class="file-list file-list-scroll"></ul>
+        </section>
+
         <section class="card" aria-labelledby="modified-files-heading">
           <div class="card-header">
             <h2 id="modified-files-heading">Modified Files</h2>

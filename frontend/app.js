@@ -1,13 +1,18 @@
 (() => {
   const POLL_INTERVAL_MS = 350;
   const ACTIVE_STATES = new Set(["pending", "planning", "executing", "verifying"]);
+  const STORAGE_KEY_ACTIVE_RUN = "devpilot.activeRunId";
 
   const state = {
     activeRunId: null,
     pollTimer: null,
+    pollInFlight: false,
+    pollGeneration: 0,
     selectedFilePath: null,
     submittingApproval: false,
     maxAgentSteps: null,
+    maxRetries: null,
+    maxPlanningFailures: null,
   };
 
   const els = {
@@ -35,7 +40,10 @@
     metricState: document.getElementById("metric-state"),
     metricSteps: document.getElementById("metric-steps"),
     metricRetries: document.getElementById("metric-retries"),
+    metricRemaining: document.getElementById("metric-remaining"),
     metricVerified: document.getElementById("metric-verified"),
+    executionProgress: document.getElementById("execution-progress"),
+    progressText: document.getElementById("progress-text"),
     finalSummaryBox: document.getElementById("final-summary-box"),
     finalSummaryText: document.getElementById("final-summary-text"),
     planBadge: document.getElementById("plan-badge"),
@@ -47,6 +55,9 @@
     verificationBadge: document.getElementById("verification-badge"),
     verificationSummary: document.getElementById("verification-summary"),
     verificationEvidenceList: document.getElementById("verification-evidence-list"),
+    recentRunsCount: document.getElementById("recent-runs-count"),
+    recentRunsEmpty: document.getElementById("recent-runs-empty"),
+    recentRunsList: document.getElementById("recent-runs-list"),
     modifiedCountBadge: document.getElementById("modified-count-badge"),
     modifiedEmpty: document.getElementById("modified-empty"),
     modifiedFilesList: document.getElementById("modified-files-list"),
@@ -55,6 +66,27 @@
     previewFilePath: document.getElementById("preview-file-path"),
     filePreviewContent: document.getElementById("file-preview-content"),
   };
+
+  function saveActiveRunId(runId) {
+    state.activeRunId = runId;
+    try {
+      if (runId) {
+        window.localStorage.setItem(STORAGE_KEY_ACTIVE_RUN, runId);
+      } else {
+        window.localStorage.removeItem(STORAGE_KEY_ACTIVE_RUN);
+      }
+    } catch {
+      // Ignore storage errors in restricted browser contexts.
+    }
+  }
+
+  function loadStoredRunId() {
+    try {
+      return window.localStorage.getItem(STORAGE_KEY_ACTIVE_RUN);
+    } catch {
+      return null;
+    }
+  }
 
   function showError(message) {
     els.errorBanner.textContent = message;
@@ -83,7 +115,10 @@
       const errCode = data?.error?.code || `HTTP_${response.status}`;
       const errMsg = data?.error?.message || response.statusText || "Request failed.";
       const requestId = data?.request_id ? ` [Request ID: ${data.request_id}]` : "";
-      throw new Error(`${errCode}: ${errMsg}${requestId}`);
+      const err = new Error(`${errCode}: ${errMsg}${requestId}`);
+      err.code = errCode;
+      err.status = response.status;
+      throw err;
     }
     return data;
   }
@@ -96,11 +131,13 @@
       case "approved":
         return "badge badge-success";
       case "awaiting_approval":
+      case "interrupted":
       case "retrying":
         return "badge badge-warning";
       case "failed":
       case "error":
       case "rejected":
+      case "skipped_duplicate":
         return "badge badge-error";
       case "planning":
       case "executing":
@@ -159,7 +196,7 @@
       let stepStatus = "pending";
       if (run.status === "completed") {
         stepStatus = "completed";
-      } else if (run.status === "failed") {
+      } else if (run.status === "failed" || run.status === "interrupted") {
         stepStatus = index < toolActionsExecuted ? "completed" : "failed";
       } else if (index < toolActionsExecuted) {
         stepStatus = "completed";
@@ -221,7 +258,9 @@
         const msg = details.error || details.message || details.summary;
         const msgEl = createEl(
           "p",
-          entry.status === "error" || entry.status === "failed" ? "alert alert-error" : "muted-text",
+          entry.status === "error" || entry.status === "failed" || entry.status === "interrupted"
+            ? "alert alert-error"
+            : "muted-text",
           msg
         );
         li.appendChild(msgEl);
@@ -239,7 +278,7 @@
       els.verificationBadge.className = "badge badge-neutral";
       els.verificationBadge.textContent = run.status === "verifying" ? "Verifying..." : "Pending";
       els.verificationSummary.textContent =
-        run.status === "failed"
+        run.status === "failed" || run.status === "interrupted"
           ? "Run did not reach workspace verification."
           : "Verification inspects actual disk state after execution finishes.";
       return;
@@ -299,25 +338,41 @@
       els.runIdLabel.textContent = `Run: ${run.run_id}`;
     }
 
+    const maxSteps = run.max_steps ?? state.maxAgentSteps ?? 30;
+    const maxRetries = run.max_retries ?? state.maxRetries ?? 3;
+    const remainingSteps =
+      run.remaining_steps ?? Math.max(0, maxSteps - (run.steps_executed || 0));
+
     els.runStatusBadge.className = statusBadgeClass(run.status);
     els.runStatusBadge.textContent = run.status.replace("_", " ").toUpperCase();
     els.metricState.textContent = run.status.replace("_", " ");
-    els.metricSteps.textContent = state.maxAgentSteps
-      ? `${run.steps_executed} / ${state.maxAgentSteps}`
-      : String(run.steps_executed);
-    els.metricRetries.textContent = String(run.retries_used);
+    els.metricSteps.textContent = `${run.steps_executed} / ${maxSteps}`;
+    els.metricRetries.textContent = `${run.retries_used} / ${maxRetries}`;
+    els.metricRemaining.textContent = `${remainingSteps} steps left`;
+
+    els.executionProgress.max = maxSteps;
+    if (run.status === "completed") {
+      els.executionProgress.value = maxSteps;
+      els.progressText.textContent = `100% (${run.steps_executed}/${maxSteps} steps)`;
+    } else {
+      els.executionProgress.value = Math.min(run.steps_executed || 0, maxSteps);
+      const pct = maxSteps > 0 ? Math.round(((run.steps_executed || 0) / maxSteps) * 100) : 0;
+      els.progressText.textContent = `${pct}% (${remainingSteps} remaining)`;
+    }
 
     if (run.verified) {
       els.metricVerified.textContent = "Verified on disk";
     } else if (run.status === "failed") {
       els.metricVerified.textContent = "Failed";
+    } else if (run.status === "interrupted") {
+      els.metricVerified.textContent = "Interrupted";
     } else if (run.status === "awaiting_approval") {
       els.metricVerified.textContent = "Awaiting approval";
     } else {
       els.metricVerified.textContent = "Pending";
     }
 
-    if (run.status === "failed" && run.error) {
+    if ((run.status === "failed" || run.status === "interrupted") && run.error) {
       showError(run.error);
     }
 
@@ -338,6 +393,39 @@
     renderExecutionLog(run);
     renderVerification(run);
     renderModifiedFiles(run);
+  }
+
+  function renderRecentRuns(runs) {
+    clearChildren(els.recentRunsList);
+    const items = Array.isArray(runs) ? runs : [];
+    els.recentRunsCount.textContent = String(items.length);
+    els.recentRunsEmpty.hidden = items.length > 0;
+
+    items.forEach((run) => {
+      const li = createEl("li");
+      const btn = createEl("button", "file-item-btn");
+      btn.type = "button";
+      if (state.activeRunId === run.run_id) btn.classList.add("is-selected");
+      const shortObjective =
+        run.objective.length > 36 ? `${run.objective.slice(0, 36)}...` : run.objective;
+      btn.appendChild(createEl("span", "", shortObjective));
+      btn.appendChild(
+        createEl("span", statusBadgeClass(run.status), run.status.replace("_", " "))
+      );
+      btn.addEventListener("click", () => selectRun(run.run_id));
+      li.appendChild(btn);
+      els.recentRunsList.appendChild(li);
+    });
+  }
+
+  async function loadRecentRuns() {
+    try {
+      const runs = await apiFetch("/api/v1/agent/runs");
+      renderRecentRuns(runs);
+      return runs;
+    } catch {
+      return [];
+    }
   }
 
   async function loadSystemStatus() {
@@ -361,7 +449,10 @@
         ? "Enabled (HIGH risk gated)"
         : "Disabled";
       state.maxAgentSteps = info.max_agent_steps;
-      els.limitsStatus.textContent = `${info.max_agent_steps} steps / ${info.max_retries} retries`;
+      state.maxRetries = info.max_retries;
+      state.maxPlanningFailures = info.max_consecutive_planning_failures;
+      els.limitsStatus.textContent =
+        `${info.max_agent_steps} steps / ${info.max_retries} retries / ${info.max_consecutive_planning_failures} plan fails`;
       els.workspacePath.textContent = info.workspace_root;
     } catch (err) {
       els.healthStatus.textContent = "Offline";
@@ -414,29 +505,96 @@
   }
 
   function stopPolling() {
+    state.pollGeneration += 1;
     if (state.pollTimer !== null) {
       clearTimeout(state.pollTimer);
       state.pollTimer = null;
     }
   }
 
-  async function pollRun(runId) {
+  function schedulePoll(runId) {
     stopPolling();
+    const generation = state.pollGeneration;
+    state.pollTimer = setTimeout(() => pollRun(runId, generation), POLL_INTERVAL_MS);
+  }
+
+  function handleStaleRunId(runId) {
+    stopPolling();
+    saveActiveRunId(null);
+    els.runIdLabel.hidden = true;
+    els.runBtn.disabled = false;
+    els.runBtn.textContent = "Run Task";
+    showError(
+      `Previous run '${runId}' was not found on the server and its stale reference has been cleared.`
+    );
+  }
+
+  async function pollRun(runId, generation) {
+    if (state.pollInFlight) return;
+    if (generation !== state.pollGeneration || state.activeRunId !== runId) return;
+
+    state.pollInFlight = true;
     try {
       const run = await apiFetch(`/api/v1/agent/runs/${encodeURIComponent(runId)}`);
+      if (generation !== state.pollGeneration || state.activeRunId !== runId) {
+        return;
+      }
       renderRun(run);
       if (ACTIVE_STATES.has(run.status)) {
-        state.pollTimer = setTimeout(() => pollRun(runId), POLL_INTERVAL_MS);
+        state.pollTimer = setTimeout(() => pollRun(runId, generation), POLL_INTERVAL_MS);
       } else {
-        await loadWorkspaceFiles();
+        stopPolling();
+        await Promise.all([loadWorkspaceFiles(), loadRecentRuns()]);
         if (state.selectedFilePath) {
           await loadFilePreview(state.selectedFilePath);
         }
       }
     } catch (err) {
-      showError(`Failed to refresh run status: ${err.message}`);
-      els.runBtn.disabled = false;
-      els.runBtn.textContent = "Run Task";
+      if (err.code === "RUN_NOT_FOUND" || err.status === 404) {
+        handleStaleRunId(runId);
+        await loadRecentRuns();
+      } else {
+        stopPolling();
+        showError(`Failed to refresh run status: ${err.message}`);
+        els.runBtn.disabled = false;
+        els.runBtn.textContent = "Run Task";
+      }
+    } finally {
+      state.pollInFlight = false;
+    }
+  }
+
+  async function selectRun(runId) {
+    if (!runId) return;
+    clearError();
+    stopPolling();
+    saveActiveRunId(runId);
+    try {
+      const run = await apiFetch(`/api/v1/agent/runs/${encodeURIComponent(runId)}`);
+      renderRun(run);
+      await loadRecentRuns();
+      if (ACTIVE_STATES.has(run.status)) {
+        schedulePoll(runId);
+      }
+    } catch (err) {
+      if (err.code === "RUN_NOT_FOUND" || err.status === 404) {
+        handleStaleRunId(runId);
+        await loadRecentRuns();
+      } else {
+        showError(`Unable to load run '${runId}': ${err.message}`);
+      }
+    }
+  }
+
+  async function restoreSessionOnLoad() {
+    const runs = await loadRecentRuns();
+    const storedId = loadStoredRunId();
+    if (storedId) {
+      await selectRun(storedId);
+      return;
+    }
+    if (runs.length > 0) {
+      await selectRun(runs[0].run_id);
     }
   }
 
@@ -459,10 +617,11 @@
         method: "POST",
         body: JSON.stringify({ objective }),
       });
-      state.activeRunId = run.run_id;
+      saveActiveRunId(run.run_id);
       renderRun(run);
+      await loadRecentRuns();
       if (ACTIVE_STATES.has(run.status)) {
-        state.pollTimer = setTimeout(() => pollRun(run.run_id), 150);
+        schedulePoll(run.run_id);
       }
     } catch (err) {
       showError(err.message);
@@ -496,8 +655,9 @@
       );
       state.submittingApproval = false;
       renderRun(run);
+      await loadRecentRuns();
       if (ACTIVE_STATES.has(run.status)) {
-        state.pollTimer = setTimeout(() => pollRun(state.activeRunId), 150);
+        schedulePoll(state.activeRunId);
       } else {
         await loadWorkspaceFiles();
       }
@@ -525,10 +685,12 @@
   els.refreshWorkspaceBtn.addEventListener("click", () => {
     loadSystemStatus();
     loadWorkspaceFiles();
+    loadRecentRuns();
   });
   els.approveBtn.addEventListener("click", () => handleApprovalDecision("approve"));
   els.rejectBtn.addEventListener("click", () => handleApprovalDecision("reject"));
 
   loadSystemStatus();
   loadWorkspaceFiles();
+  restoreSessionOnLoad();
 })();

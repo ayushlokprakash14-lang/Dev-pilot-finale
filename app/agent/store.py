@@ -1,0 +1,416 @@
+"""SQLite-backed persistent run and approval storage for DevPilot."""
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any, Literal
+
+from app.agent.llm import ConversationMessage, ExecutionPlan, PlannedToolCall, ToolObservation
+from app.agent.orchestrator import AgentRunResult, AgentSession, AgentState, ExecutionLogEntry
+from app.models.errors import DevPilotError
+from app.security.policy import redact_secrets
+from app.verification import FileExpectation, VerificationResult
+
+_ACTIVE_STATE_VALUES: tuple[str, ...] = (
+    AgentState.PENDING.value,
+    AgentState.PLANNING.value,
+    AgentState.EXECUTING.value,
+    AgentState.VERIFYING.value,
+)
+
+
+class SQLiteRunStore:
+    """Thread-safe SQLite store for persisting runs, budgets, logs, and approval tokens."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path.expanduser().resolve()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS runs (
+                        run_id TEXT PRIMARY KEY,
+                        objective TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        plan_json TEXT,
+                        final_summary TEXT,
+                        steps_executed INTEGER NOT NULL DEFAULT 0,
+                        retries_used INTEGER NOT NULL DEFAULT 0,
+                        planning_failures INTEGER NOT NULL DEFAULT 0,
+                        max_steps INTEGER NOT NULL,
+                        max_retries INTEGER NOT NULL,
+                        max_consecutive_planning_failures INTEGER NOT NULL,
+                        execution_log_json TEXT NOT NULL DEFAULT '[]',
+                        modified_files_json TEXT NOT NULL DEFAULT '[]',
+                        verification_results_json TEXT NOT NULL DEFAULT '[]',
+                        verified INTEGER NOT NULL DEFAULT 0,
+                        pending_approval_json TEXT,
+                        pending_call_json TEXT,
+                        pending_remaining_calls_json TEXT NOT NULL DEFAULT '[]',
+                        pending_observations_json TEXT NOT NULL DEFAULT '[]',
+                        history_json TEXT NOT NULL DEFAULT '[]',
+                        file_expectations_json TEXT NOT NULL DEFAULT '[]',
+                        consumed_approval_ids_json TEXT NOT NULL DEFAULT '[]',
+                        completed_mutations_json TEXT NOT NULL DEFAULT '[]',
+                        error TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs (created_at DESC);"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS approval_tokens (
+                        approval_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        tool_name TEXT NOT NULL,
+                        risk_level TEXT NOT NULL,
+                        arguments_json TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        decision_reason TEXT,
+                        created_at TEXT NOT NULL,
+                        decided_at TEXT,
+                        FOREIGN KEY (run_id) REFERENCES runs (run_id) ON DELETE CASCADE
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_approvals_run_id ON approval_tokens (run_id);"
+                )
+
+    @staticmethod
+    def _scrub_json(value: Any, extra_secrets: tuple[str, ...]) -> str:
+        raw = json.dumps(value, default=str)
+        return redact_secrets(raw, extra_secrets=extra_secrets)
+
+    @staticmethod
+    def _scrub_text(value: str | None, extra_secrets: tuple[str, ...]) -> str | None:
+        if value is None:
+            return None
+        return redact_secrets(value, extra_secrets=extra_secrets)
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> AgentSession:
+        plan_raw = json.loads(row["plan_json"]) if row["plan_json"] else None
+        pending_approval = (
+            json.loads(row["pending_approval_json"]) if row["pending_approval_json"] else None
+        )
+        pending_call_raw = (
+            json.loads(row["pending_call_json"]) if row["pending_call_json"] else None
+        )
+        return AgentSession(
+            run_id=row["run_id"],
+            objective=row["objective"],
+            status=AgentState(row["status"]),
+            plan=ExecutionPlan.model_validate(plan_raw) if plan_raw else None,
+            final_summary=row["final_summary"],
+            steps_executed=row["steps_executed"],
+            retries_used=row["retries_used"],
+            planning_failures=row["planning_failures"],
+            max_steps=row["max_steps"],
+            max_retries=row["max_retries"],
+            max_consecutive_planning_failures=row["max_consecutive_planning_failures"],
+            execution_log=[
+                ExecutionLogEntry.model_validate(item)
+                for item in json.loads(row["execution_log_json"])
+            ],
+            modified_files=json.loads(row["modified_files_json"]),
+            verification_results=[
+                VerificationResult.model_validate(item)
+                for item in json.loads(row["verification_results_json"])
+            ],
+            verified=bool(row["verified"]),
+            pending_approval=pending_approval,
+            pending_call=(
+                PlannedToolCall.model_validate(pending_call_raw) if pending_call_raw else None
+            ),
+            pending_remaining_calls=[
+                PlannedToolCall.model_validate(item)
+                for item in json.loads(row["pending_remaining_calls_json"])
+            ],
+            pending_observations=[
+                ToolObservation.model_validate(item)
+                for item in json.loads(row["pending_observations_json"])
+            ],
+            history=[
+                ConversationMessage.model_validate(item)
+                for item in json.loads(row["history_json"])
+            ],
+            file_expectations=[
+                FileExpectation.model_validate(item)
+                for item in json.loads(row["file_expectations_json"])
+            ],
+            consumed_approval_ids=set(json.loads(row["consumed_approval_ids_json"])),
+            completed_mutations=set(json.loads(row["completed_mutations_json"])),
+            error=row["error"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def save_session(
+        self, session: AgentSession, *, extra_secrets: tuple[str, ...] = ()
+    ) -> None:
+        """Persist or update an AgentSession and any pending approval token."""
+        plan_json = (
+            self._scrub_json(session.plan.model_dump(mode="json"), extra_secrets)
+            if session.plan
+            else None
+        )
+        pending_approval_json = (
+            self._scrub_json(session.pending_approval, extra_secrets)
+            if session.pending_approval is not None
+            else None
+        )
+        pending_call_json = (
+            self._scrub_json(session.pending_call.model_dump(mode="json"), extra_secrets)
+            if session.pending_call is not None
+            else None
+        )
+        execution_log_json = self._scrub_json(
+            [e.model_dump(mode="json") for e in session.execution_log], extra_secrets
+        )
+        verification_json = self._scrub_json(
+            [v.model_dump(mode="json") for v in session.verification_results], extra_secrets
+        )
+        history_json = self._scrub_json(
+            [m.model_dump(mode="json") for m in session.history], extra_secrets
+        )
+        remaining_json = self._scrub_json(
+            [c.model_dump(mode="json") for c in session.pending_remaining_calls], extra_secrets
+        )
+        obs_json = self._scrub_json(
+            [o.model_dump(mode="json") for o in session.pending_observations], extra_secrets
+        )
+        expectations_json = self._scrub_json(
+            [f.model_dump(mode="json") for f in session.file_expectations], extra_secrets
+        )
+
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO runs (
+                        run_id, objective, status, plan_json, final_summary,
+                        steps_executed, retries_used, planning_failures,
+                        max_steps, max_retries, max_consecutive_planning_failures,
+                        execution_log_json, modified_files_json, verification_results_json,
+                        verified, pending_approval_json, pending_call_json,
+                        pending_remaining_calls_json, pending_observations_json,
+                        history_json, file_expectations_json,
+                        consumed_approval_ids_json, completed_mutations_json,
+                        error, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        status = excluded.status,
+                        plan_json = excluded.plan_json,
+                        final_summary = excluded.final_summary,
+                        steps_executed = excluded.steps_executed,
+                        retries_used = excluded.retries_used,
+                        planning_failures = excluded.planning_failures,
+                        max_steps = excluded.max_steps,
+                        max_retries = excluded.max_retries,
+                        max_consecutive_planning_failures = excluded.max_consecutive_planning_failures,
+                        execution_log_json = excluded.execution_log_json,
+                        modified_files_json = excluded.modified_files_json,
+                        verification_results_json = excluded.verification_results_json,
+                        verified = excluded.verified,
+                        pending_approval_json = excluded.pending_approval_json,
+                        pending_call_json = excluded.pending_call_json,
+                        pending_remaining_calls_json = excluded.pending_remaining_calls_json,
+                        pending_observations_json = excluded.pending_observations_json,
+                        history_json = excluded.history_json,
+                        file_expectations_json = excluded.file_expectations_json,
+                        consumed_approval_ids_json = excluded.consumed_approval_ids_json,
+                        completed_mutations_json = excluded.completed_mutations_json,
+                        error = excluded.error,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        session.run_id,
+                        self._scrub_text(session.objective, extra_secrets),
+                        session.status.value,
+                        plan_json,
+                        self._scrub_text(session.final_summary, extra_secrets),
+                        session.steps_executed,
+                        session.retries_used,
+                        session.planning_failures,
+                        session.max_steps,
+                        session.max_retries,
+                        session.max_consecutive_planning_failures,
+                        execution_log_json,
+                        self._scrub_json(session.modified_files, extra_secrets),
+                        verification_json,
+                        1 if session.verified else 0,
+                        pending_approval_json,
+                        pending_call_json,
+                        remaining_json,
+                        obs_json,
+                        history_json,
+                        expectations_json,
+                        json.dumps(sorted(session.consumed_approval_ids)),
+                        json.dumps(sorted(session.completed_mutations)),
+                        self._scrub_text(session.error, extra_secrets),
+                        session.created_at.isoformat(),
+                        session.updated_at.isoformat(),
+                    ),
+                )
+
+                if session.status == AgentState.AWAITING_APPROVAL and session.pending_approval:
+                    approval_id = session.pending_approval.get("approval_id")
+                    if isinstance(approval_id, str) and approval_id:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO approval_tokens (
+                                approval_id, run_id, tool_name, risk_level,
+                                arguments_json, status, created_at
+                            ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                            """,
+                            (
+                                approval_id,
+                                session.run_id,
+                                str(session.pending_approval.get("tool", "")),
+                                str(session.pending_approval.get("risk_level", "high")),
+                                self._scrub_json(
+                                    session.pending_approval.get("arguments", {}),
+                                    extra_secrets,
+                                ),
+                                session.updated_at.isoformat(),
+                            ),
+                        )
+
+    def get_session(self, run_id: str) -> AgentSession | None:
+        """Load a persisted AgentSession by run_id."""
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    return None
+                return self._row_to_session(row)
+
+    def get_snapshot(self, run_id: str) -> AgentRunResult | None:
+        """Load a read-only AgentRunResult snapshot by run_id."""
+        session = self.get_session(run_id)
+        return session.to_result() if session is not None else None
+
+    def list_snapshots(self, *, limit: int = 20) -> list[AgentRunResult]:
+        """List persisted runs newest-first."""
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [self._row_to_session(row).to_result() for row in rows]
+
+    def mark_active_runs_interrupted(self) -> int:
+        """Transition any runs left active from a prior backend process to INTERRUPTED."""
+        now = datetime.now(timezone.utc)
+        reason = "Run was interrupted because the backend process restarted before completion."
+        placeholders = ",".join("?" for _ in _ACTIVE_STATE_VALUES)
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM runs WHERE status IN ({placeholders})",
+                    _ACTIVE_STATE_VALUES,
+                ).fetchall()
+                for row in rows:
+                    session = self._row_to_session(row)
+                    session.status = AgentState.INTERRUPTED
+                    session.error = reason
+                    session.updated_at = now
+                    session.execution_log.append(
+                        ExecutionLogEntry(
+                            step=session.steps_executed,
+                            state=AgentState.INTERRUPTED,
+                            action="process_restart",
+                            status="interrupted",
+                            details={"message": reason},
+                            timestamp=now,
+                        )
+                    )
+                    conn.execute(
+                        """
+                        UPDATE runs
+                        SET status = ?, error = ?, execution_log_json = ?, updated_at = ?
+                        WHERE run_id = ?
+                        """,
+                        (
+                            session.status.value,
+                            session.error,
+                            json.dumps([e.model_dump(mode="json") for e in session.execution_log]),
+                            now.isoformat(),
+                            session.run_id,
+                        ),
+                    )
+                return len(rows)
+
+    def consume_approval_token(
+        self,
+        *,
+        run_id: str,
+        approval_id: str,
+        decision: Literal["approve", "reject"],
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically verify and consume a pending approval token in SQLite."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        new_status = "approved" if decision == "approve" else "rejected"
+
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM approval_tokens WHERE approval_id = ?",
+                    (approval_id,),
+                ).fetchone()
+                if row is None or row["run_id"] != run_id:
+                    raise DevPilotError(
+                        "Approval ID does not match the pending operation.",
+                        error_code="APPROVAL_MISMATCH",
+                        status_code=409,
+                    )
+                if row["status"] != "pending":
+                    raise DevPilotError(
+                        "Approval token has already been used.",
+                        error_code="APPROVAL_ALREADY_USED",
+                        status_code=409,
+                    )
+                cursor = conn.execute(
+                    """
+                    UPDATE approval_tokens
+                    SET status = ?, decision_reason = ?, decided_at = ?
+                    WHERE approval_id = ? AND run_id = ? AND status = 'pending'
+                    """,
+                    (new_status, reason, now_iso, approval_id, run_id),
+                )
+                if cursor.rowcount != 1:
+                    raise DevPilotError(
+                        "Approval token has already been used.",
+                        error_code="APPROVAL_ALREADY_USED",
+                        status_code=409,
+                    )
+                return {
+                    "approval_id": row["approval_id"],
+                    "tool_name": row["tool_name"],
+                    "arguments": json.loads(row["arguments_json"]),
+                    "status": new_status,
+                }

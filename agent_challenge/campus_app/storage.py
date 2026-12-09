@@ -106,6 +106,35 @@ class Database:
         with open(self.students_path, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2)
 
+    def save_student(self, student: Student) -> None:
+        students = self.load_students()
+        for idx, existing in enumerate(students):
+            if existing.student_id.lower() == student.student_id.lower():
+                students[idx] = student
+                self.save_students(students)
+                return
+        students.append(student)
+        self.save_students(students)
+
+    def update_student(self, original_student_id: str, student: Student) -> None:
+        students = self.load_students()
+        for idx, existing in enumerate(students):
+            if existing.student_id.lower() == original_student_id.strip().lower():
+                students[idx] = student
+                self.save_students(students)
+                return
+        raise ValueError(f"Student ID '{original_student_id}' not found.")
+
+    def delete_student(self, student_id: str) -> bool:
+        students = self.load_students()
+        filtered = [s for s in students if s.student_id.lower() != student_id.strip().lower()]
+        if len(filtered) == len(students):
+            return False
+        self.save_students(filtered)
+        records = [r for r in self.load_attendance() if r.student_id.lower() != student_id.strip().lower()]
+        self.save_attendance(records)
+        return True
+
     def load_attendance(self) -> List[AttendanceRecord]:
         if not os.path.exists(self.attendance_path):
             return []
@@ -116,11 +145,29 @@ class Database:
         except (json.JSONDecodeError, IOError):
             return []
 
-    def save_attendance(self, records: List[AttendanceRecord]) -> None:
+    def save_attendance(self, records_or_record: Any) -> Any:
         ensure_data_dir()
-        data = [r.to_dict() for r in records]
-        with open(self.attendance_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2)
+        if isinstance(records_or_record, list):
+            data = [r.to_dict() for r in records_or_record]
+            with open(self.attendance_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2)
+            return None
+
+        record: AttendanceRecord = records_or_record
+        records = self.load_attendance()
+        for existing in records:
+            if (
+                existing.student_id.lower() == record.student_id.lower()
+                and existing.date == record.date
+                and existing.course.lower() == record.course.lower()
+            ):
+                existing.status = record.status
+                existing.course = record.course
+                self.save_attendance(records)
+                return existing
+        records.append(record)
+        self.save_attendance(records)
+        return record
 
     def load_timetable(self) -> List[Dict[str, str]]:
         if not os.path.exists(self.timetable_path):

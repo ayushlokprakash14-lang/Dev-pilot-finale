@@ -80,3 +80,20 @@ class PlannerError(DevPilotError):
 
     status_code = 502
     error_code = "PLANNER_ERROR"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = True,
+        error_code: str | None = None,
+        status_code: int | None = None,
+        details: dict[str, Any] | list[Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            error_code=error_code,
+            status_code=status_code,
+            details=details,
+        )
+        self.retryable = retryable

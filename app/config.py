@@ -31,8 +31,10 @@ class Settings(BaseSettings):
 
     # Security and bounded execution controls
     workspace_root: Path = Field(default_factory=Path.cwd)
-    max_agent_steps: int = Field(default=15, ge=1, le=100)
+    run_db_path: Path | None = None
+    max_agent_steps: int = Field(default=30, ge=1, le=100)
     max_retries: int = Field(default=3, ge=0, le=10)
+    max_consecutive_planning_failures: int = Field(default=2, ge=1, le=10)
     command_timeout_seconds: int = Field(default=30, ge=1, le=300)
     require_approval_for_risky_ops: bool = True
 
@@ -56,6 +58,13 @@ class Settings(BaseSettings):
     def is_gemini_configured(self) -> bool:
         """Return whether a non-empty Gemini API key is configured."""
         return bool(self.gemini_api_key and self.gemini_api_key.get_secret_value().strip())
+
+    @property
+    def resolved_run_db_path(self) -> Path:
+        """Return the resolved SQLite run storage path (isolated per workspace by default)."""
+        if self.run_db_path is not None:
+            return self.run_db_path.expanduser().resolve()
+        return self.workspace_root / ".devpilot" / "runs.db"
 
 
 @lru_cache

@@ -1,6 +1,8 @@
 """AI planning and reasoning integration using the official Google GenAI SDK."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
+import logging
 from typing import Any, Literal
 
 from google import genai
@@ -11,6 +13,8 @@ from app.config import Settings
 from app.models.errors import ConfigurationError, PlannerError
 from app.security.policy import redact_secrets
 from app.tools.registry import ToolMetadata
+
+logger = logging.getLogger("devpilot.planner")
 
 
 class ExecutionPlan(BaseModel):
@@ -112,6 +116,63 @@ class GeminiPlanner(AgentPlanner):
 
     def _sanitize_error(self, exc: Exception) -> str:
         return redact_secrets(str(exc), extra_secrets=self._secret_tuple)
+
+    def _classify_exception(self, exc: Exception) -> tuple[bool, str, str]:
+        """Classify upstream SDK errors into (retryable, error_code, safe_message)."""
+        sanitized = self._sanitize_error(exc)
+        lowered = sanitized.lower()
+        status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+
+        is_auth_error = (
+            isinstance(exc, PermissionError)
+            or status_code in (401, 403)
+            or any(
+                marker in lowered
+                for marker in (
+                    "401",
+                    "403",
+                    "unauthorized",
+                    "unauthenticated",
+                    "permission_denied",
+                    "permission denied",
+                    "api_key_invalid",
+                    "invalid api key",
+                )
+            )
+        )
+        if is_auth_error:
+            logger.error("Gemini authentication/permission error: %s", sanitized)
+            return (
+                False,
+                "PLANNER_AUTH_ERROR",
+                "Gemini API authentication failed. Verify DEVPILOT_GEMINI_API_KEY.",
+            )
+
+        is_bad_request = status_code in (400, 404) or any(
+            marker in lowered
+            for marker in ("invalid_argument", "model not found", "400 bad request")
+        )
+        if is_bad_request:
+            logger.error("Gemini invalid request error: %s", sanitized)
+            return (
+                False,
+                "PLANNER_BAD_REQUEST",
+                f"Gemini rejected the request configuration: {sanitized}",
+            )
+
+        is_rate_limit = status_code == 429 or any(
+            marker in lowered for marker in ("429", "resource_exhausted", "rate limit", "quota")
+        )
+        if is_rate_limit:
+            logger.warning("Gemini rate limit encountered: %s", sanitized)
+            return (
+                True,
+                "PLANNER_RATE_LIMITED",
+                f"Gemini rate limit exceeded: {sanitized}",
+            )
+
+        logger.warning("Transient Gemini planner error: %s", sanitized)
+        return (True, "PLANNER_TRANSIENT_ERROR", f"Temporary Gemini request failure: {sanitized}")
 
     @staticmethod
     def _build_gemini_tools(tools: list[ToolMetadata]) -> list[types.Tool]:
@@ -228,8 +289,11 @@ class GeminiPlanner(AgentPlanner):
                 details=exc.errors(),
             ) from exc
         except Exception as exc:
+            retryable, error_code, safe_msg = self._classify_exception(exc)
             raise PlannerError(
-                f"Gemini planning request failed: {self._sanitize_error(exc)}"
+                safe_msg,
+                retryable=retryable,
+                error_code=error_code,
             ) from exc
 
     def next_turn(
@@ -257,44 +321,62 @@ class GeminiPlanner(AgentPlanner):
                 contents=contents,
                 config=types.GenerateContentConfig(**config_kwargs),
             )
-        except Exception as exc:
-            raise PlannerError(
-                f"Gemini execution turn failed: {self._sanitize_error(exc)}"
-            ) from exc
-
-        candidates = getattr(response, "candidates", None) or []
-        candidate_content = (
-            candidates[0].content
-            if candidates and getattr(candidates[0], "content", None) is not None
-            else None
-        )
-        text_output = (
-            self._extract_text_parts(candidate_content)
-            if candidate_content is not None
-            else ""
-        )
-
-        raw_calls = getattr(response, "function_calls", None) or []
-        planned_calls = [
-            PlannedToolCall(
-                name=call.name,
-                arguments=dict(call.args or {}),
+            candidates = getattr(response, "candidates", None) or []
+            candidate_content = (
+                candidates[0].content
+                if candidates and getattr(candidates[0], "content", None) is not None
+                else None
             )
-            for call in raw_calls
-            if getattr(call, "name", None)
-        ]
+            text_output = (
+                self._extract_text_parts(candidate_content)
+                if candidate_content is not None
+                else ""
+            )
 
-        if planned_calls:
+            raw_calls = getattr(response, "function_calls", None) or []
+            planned_calls: list[PlannedToolCall] = []
+            for call in raw_calls:
+                call_name = getattr(call, "name", None)
+                if not isinstance(call_name, str) or not call_name.strip():
+                    raise PlannerError("Gemini returned a tool call without a valid tool name.")
+                raw_args = getattr(call, "args", None)
+                if raw_args is None:
+                    args_dict: dict[str, Any] = {}
+                elif isinstance(raw_args, Mapping):
+                    args_dict = dict(raw_args)
+                else:
+                    raise PlannerError(
+                        f"Gemini returned malformed arguments for tool '{call_name}'."
+                    )
+                planned_calls.append(
+                    PlannedToolCall(name=call_name.strip(), arguments=args_dict)
+                )
+
+            if planned_calls:
+                return PlannerTurn(
+                    thought=text_output or None,
+                    tool_calls=planned_calls,
+                    is_complete=False,
+                    raw_model_content=candidate_content,
+                )
+
+            if not text_output:
+                raise PlannerError(
+                    "Gemini returned an empty response without tool calls or completion text."
+                )
+
             return PlannerTurn(
-                thought=text_output or None,
-                tool_calls=planned_calls,
-                is_complete=False,
+                thought=text_output,
+                final_answer=text_output,
+                is_complete=True,
                 raw_model_content=candidate_content,
             )
-
-        return PlannerTurn(
-            thought=text_output or None,
-            final_answer=text_output or "Objective completed.",
-            is_complete=True,
-            raw_model_content=candidate_content,
-        )
+        except PlannerError:
+            raise
+        except Exception as exc:
+            retryable, error_code, safe_msg = self._classify_exception(exc)
+            raise PlannerError(
+                safe_msg,
+                retryable=retryable,
+                error_code=error_code,
+            ) from exc

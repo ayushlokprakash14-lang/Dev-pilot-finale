@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class HealthResponse(BaseModel):
@@ -54,6 +54,8 @@ class AgentRunRequest(BaseModel):
 class ApprovalDecisionRequest(BaseModel):
     """User authorization decision for an awaiting-approval tool execution."""
 
+    model_config = ConfigDict(extra="forbid")
+
     approval_id: str = Field(min_length=1, max_length=128)
     decision: Literal["approve", "reject"]
     reason: str | None = Field(default=None, max_length=500)
@@ -70,5 +72,6 @@ class SystemInfoResponse(BaseModel):
     workspace_root: str
     max_agent_steps: int
     max_retries: int
+    max_consecutive_planning_failures: int
     require_approval_for_risky_ops: bool
     tools: list[dict[str, Any]] = Field(default_factory=list)

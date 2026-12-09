@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.agent import AgentOrchestrator, AgentRunResult, RunManager
+from app.agent import AgentOrchestrator, AgentRunResult, RunManager, SQLiteRunStore
 from app.config import Settings, get_settings
 from app.models.common import (
     AgentRunRequest,
@@ -25,7 +25,7 @@ from app.models.common import (
     SystemInfoResponse,
 )
 from app.models.errors import DevPilotError
-from app.security import SecurityPolicy, WorkspaceGuard
+from app.security import SecurityPolicy, WorkspaceGuard, redact_secrets
 from app.tools import ToolRegistry, create_default_tool_registry
 
 logger = logging.getLogger("devpilot.api")
@@ -46,6 +46,16 @@ def _get_request_id(request: Request) -> str | None:
     return getattr(request.state, "request_id", None)
 
 
+def _sanitize_error_payload(value: Any, extra_secrets: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value, extra_secrets=extra_secrets)
+    if isinstance(value, dict):
+        return {k: _sanitize_error_payload(v, extra_secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_error_payload(item, extra_secrets) for item in value]
+    return value
+
+
 def _build_error_response(
     *,
     request: Request,
@@ -54,12 +64,21 @@ def _build_error_response(
     message: str,
     details: dict[str, Any] | list[Any] | None = None,
 ) -> JSONResponse:
-    """Build a consistent structured JSON error response."""
+    """Build a consistent structured JSON error response with secret redaction."""
+    app_settings: Settings | None = getattr(request.app.state, "settings", None)
+    extra_secrets: tuple[str, ...] = (
+        (app_settings.gemini_api_key.get_secret_value(),)
+        if app_settings and app_settings.is_gemini_configured and app_settings.gemini_api_key
+        else ()
+    )
+    encoded_details = jsonable_encoder(details) if details is not None else None
     payload = ErrorResponse(
         error=ErrorDetail(
             code=code,
-            message=message,
-            details=jsonable_encoder(details) if details is not None else None,
+            message=redact_secrets(message, extra_secrets=extra_secrets),
+            details=_sanitize_error_payload(encoded_details, extra_secrets)
+            if encoded_details is not None
+            else None,
         ),
         request_id=_get_request_id(request),
     )
@@ -92,7 +111,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url="/redoc" if resolved_settings.environment != "production" else None,
     )
     application.state.settings = resolved_settings
-    application.state.run_manager = RunManager()
+    run_store = SQLiteRunStore(resolved_settings.resolved_run_db_path)
+    application.state.run_store = run_store
+    application.state.run_manager = RunManager(run_store=run_store)
 
     application.add_middleware(
         CORSMiddleware,
@@ -210,6 +231,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             workspace_root=str(current_settings.workspace_root),
             max_agent_steps=current_settings.max_agent_steps,
             max_retries=current_settings.max_retries,
+            max_consecutive_planning_failures=current_settings.max_consecutive_planning_failures,
             require_approval_for_risky_ops=current_settings.require_approval_for_risky_ops,
             tools=[tool.model_dump(mode="json") for tool in registry.list_metadata()],
         )
@@ -298,12 +320,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         run_id: str, payload: ApprovalDecisionRequest
     ) -> AgentRunResult:
         """Approve or reject a pending high-risk operation and resume/halt safely."""
+        current_settings: Settings = application.state.settings
         run_manager: RunManager = application.state.run_manager
+        planner_factory = getattr(application.state, "planner_factory", None)
         return run_manager.submit_approval(
             run_id,
             approval_id=payload.approval_id,
             decision=payload.decision,
             reason=payload.reason,
+            settings=current_settings,
+            planner_factory=planner_factory,
         )
 
     return application

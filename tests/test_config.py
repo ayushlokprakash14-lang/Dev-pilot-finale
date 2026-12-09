@@ -6,14 +6,16 @@ from pydantic import ValidationError
 from app.config import Settings
 
 
-def test_settings_defaults_and_workspace_resolution(tmp_path) -> None:
+def test_settings_defaults_and_workspace_resolution(tmp_path, monkeypatch) -> None:
     """Settings resolve workspace_root and apply bounded operational defaults."""
-    settings = Settings(workspace_root=tmp_path)
+    monkeypatch.delenv("DEVPILOT_GEMINI_API_KEY", raising=False)
+    settings = Settings(_env_file=None, workspace_root=tmp_path)
 
     assert settings.app_name == "DevPilot"
     assert settings.workspace_root == tmp_path.resolve()
-    assert settings.max_agent_steps == 15
+    assert settings.max_agent_steps == 30
     assert settings.max_retries == 3
+    assert settings.max_consecutive_planning_failures == 2
     assert settings.require_approval_for_risky_ops is True
     assert settings.is_gemini_configured is False
 

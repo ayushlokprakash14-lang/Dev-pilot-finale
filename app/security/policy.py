@@ -25,11 +25,13 @@ class OperationDecision(StrEnum):
 
 
 _ALLOWED_ENV_TEMPLATES: frozenset[str] = frozenset({".env.example", ".env.sample", ".env.template"})
-_PROTECTED_DIR_NAMES: frozenset[str] = frozenset({".git"})
+_PROTECTED_DIR_NAMES: frozenset[str] = frozenset({".git", ".devpilot"})
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?([^\s'\"]{8,})['\"]?"
 )
 _GOOGLE_API_KEY_RE = re.compile(r"AIza[0-9A-Za-z\-_]{20,}")
+_BEARER_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)[^\s'\"]{8,}")
+_URL_KEY_PARAM_RE = re.compile(r"(?i)([?&](?:key|api_key|token)=)[^\s&'\"]+")
 
 
 def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -39,6 +41,8 @@ def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
         if secret and len(secret) >= 4:
             redacted = redacted.replace(secret, "[REDACTED]")
     redacted = _GOOGLE_API_KEY_RE.sub("[REDACTED_API_KEY]", redacted)
+    redacted = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _URL_KEY_PARAM_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _SECRET_ASSIGNMENT_RE.sub(r"\1=[REDACTED]", redacted)
     return redacted
 
@@ -49,20 +53,42 @@ class WorkspaceGuard:
     def __init__(self, workspace_root: Path) -> None:
         self.workspace_root = workspace_root.expanduser().resolve()
 
+    @staticmethod
+    def _validate_raw_path_syntax(candidate: str | Path) -> str:
+        raw_str = str(candidate)
+        if "\x00" in raw_str:
+            raise WorkspaceBoundaryError(
+                "Path contains invalid null-byte sequence.",
+            )
+        # Disallow NTFS Alternate Data Streams or extra colons after optional Windows drive prefix.
+        colon_check = raw_str[2:] if len(raw_str) >= 2 and raw_str[0].isalpha() and raw_str[1] == ":" else raw_str
+        if ":" in colon_check:
+            raise WorkspaceBoundaryError(
+                "Path contains disallowed stream or device syntax.",
+            )
+        return raw_str
+
     def resolve_path(self, candidate: str | Path) -> Path:
         """Resolve a relative or absolute path and ensure it remains inside workspace_root."""
-        raw_path = Path(candidate)
-        resolved = (
-            raw_path.resolve()
-            if raw_path.is_absolute()
-            else (self.workspace_root / raw_path).resolve()
-        )
+        raw_str = self._validate_raw_path_syntax(candidate)
+        raw_path = Path(raw_str)
+        try:
+            resolved = (
+                raw_path.resolve()
+                if raw_path.is_absolute()
+                else (self.workspace_root / raw_path).resolve()
+            )
+        except (OSError, ValueError) as exc:
+            raise WorkspaceBoundaryError(
+                "Invalid filesystem path within workspace.",
+            ) from exc
+
         try:
             resolved.relative_to(self.workspace_root)
         except ValueError as exc:
             raise WorkspaceBoundaryError(
                 "Path escapes the configured workspace boundary.",
-                details={"requested_path": str(candidate)},
+                details={"requested_path": raw_str if not raw_path.is_absolute() else "<external>"},
             ) from exc
         return resolved
 
@@ -102,10 +128,11 @@ class SecurityPolicy:
     def is_protected_path(self, resolved_path: Path) -> bool:
         """Return True if the resolved workspace path targets sensitive files or VCS internals."""
         rel = resolved_path.relative_to(self.workspace_guard.workspace_root)
-        lowered_parts = [part.lower() for part in rel.parts]
-        if any(part in _PROTECTED_DIR_NAMES for part in lowered_parts):
+        # Strip trailing spaces/dots to block Windows normalization tricks like '.env.' or '.git '.
+        normalized_parts = [part.rstrip(" .").lower() for part in rel.parts]
+        if any(part in _PROTECTED_DIR_NAMES for part in normalized_parts):
             return True
-        name = resolved_path.name.lower()
+        name = resolved_path.name.rstrip(" .").lower()
         if (name == ".env" or name.startswith(".env.")) and name not in _ALLOWED_ENV_TEMPLATES:
             return True
         return False
@@ -116,7 +143,7 @@ class SecurityPolicy:
         if self.is_protected_path(resolved):
             raise SecurityViolationError(
                 "Access to protected environment or VCS files is prohibited.",
-                details={"requested_path": str(candidate)},
+                details={"requested_path": self.workspace_guard.relative_posix(resolved)},
             )
         return resolved
 

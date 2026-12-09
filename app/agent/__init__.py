@@ -17,6 +17,7 @@ from app.agent.orchestrator import (
     ExecutionLogEntry,
 )
 from app.agent.session import RunManager
+from app.agent.store import SQLiteRunStore
 
 __all__ = [
     "AgentOrchestrator",
@@ -31,5 +32,6 @@ __all__ = [
     "PlannedToolCall",
     "PlannerTurn",
     "RunManager",
+    "SQLiteRunStore",
     "ToolObservation",
 ]

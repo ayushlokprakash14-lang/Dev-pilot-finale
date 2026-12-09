@@ -10,7 +10,7 @@ from app.security.policy import RiskLevel, SecurityPolicy
 from app.tools.registry import BaseTool, ToolRegistry
 
 _SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
-    {".git", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules"}
+    {".git", ".devpilot", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules"}
 )
 _MAX_READ_BYTES = 512 * 1024
 
@@ -94,6 +94,9 @@ class ListFilesTool(WorkspaceTool):
                     # Skip symlinks pointing outside the workspace boundary.
                     continue
                 if security_policy.is_protected_path(resolved_item):
+                    continue
+                if item.is_symlink() and not resolved_item.exists():
+                    # Ignore broken symlinks safely rather than failing directory listing.
                     continue
 
                 is_dir = resolved_item.is_dir()
@@ -224,7 +227,7 @@ class CreateFileTool(WorkspaceTool):
                 )
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(validated.content, encoding="utf-8")
+        target.write_text(validated.content, encoding="utf-8", newline="\n")
 
         return {
             "path": security_policy.workspace_guard.relative_posix(target),
@@ -299,7 +302,7 @@ class EditFileTool(WorkspaceTool):
             updated = original.replace(validated.target, validated.replacement, 1)
             replacements = 1
 
-        target_path.write_text(updated, encoding="utf-8")
+        target_path.write_text(updated, encoding="utf-8", newline="\n")
 
         return {
             "path": security_policy.workspace_guard.relative_posix(target_path),
