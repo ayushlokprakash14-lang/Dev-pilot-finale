@@ -1,0 +1,1 @@
+"""SmartCampus test suite."""
