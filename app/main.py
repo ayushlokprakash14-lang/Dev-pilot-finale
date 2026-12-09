@@ -236,7 +236,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @application.get("/api/v1/system/info", response_model=SystemInfoResponse, tags=["system"])
-    async def system_info() -> SystemInfoResponse:
+    def system_info() -> SystemInfoResponse:
         """Return non-sensitive runtime configuration, workspace info, and tool catalog."""
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
@@ -256,7 +256,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
 
     @application.get("/api/v1/workspace", response_model=WorkspaceResponse, tags=["workspace"])
-    async def get_workspace() -> WorkspaceResponse:
+    def get_workspace() -> WorkspaceResponse:
         """Return active configured workspace path and whether switching is permitted."""
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
@@ -272,7 +272,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
 
     @application.put("/api/v1/workspace", response_model=WorkspaceResponse, tags=["workspace"])
-    async def update_workspace(payload: WorkspaceUpdateRequest) -> WorkspaceResponse:
+    def update_workspace(payload: WorkspaceUpdateRequest) -> WorkspaceResponse:
         """Validate, persist, and switch the active configured workspace directory."""
         with application.state.workspace_lock:
             blocking = (
@@ -300,7 +300,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
 
     @application.get("/api/v1/workspace/files", tags=["workspace"])
-    async def list_workspace_files(
+    def list_workspace_files(
         directory: str = Query(default="."),
     ) -> dict[str, Any]:
         """List files inside the configured workspace via SecurityPolicy and ToolRegistry."""
@@ -314,7 +314,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @application.get("/api/v1/workspace/file", tags=["workspace"])
-    async def read_workspace_file(
+    def read_workspace_file(
         path: str = Query(..., min_length=1),
         start_line: int = Query(default=1, ge=1),
         end_line: int | None = Query(default=None, ge=1),
@@ -329,7 +329,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return registry.execute("read_file", args, security_policy=policy)
 
     @application.post("/api/v1/agent/run", response_model=AgentRunResult, tags=["agent"])
-    async def run_agent(payload: AgentRunRequest) -> AgentRunResult:
+    def run_agent(payload: AgentRunRequest) -> AgentRunResult:
         """Run the autonomous DevPilot agent synchronously and return the full result."""
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
@@ -357,7 +357,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status_code=status.HTTP_202_ACCEPTED,
         tags=["agent"],
     )
-    async def start_agent_run(payload: AgentRunRequest) -> AgentRunResult:
+    def start_agent_run(payload: AgentRunRequest) -> AgentRunResult:
         """Start an asynchronous agent run for live progress tracking and approvals."""
         with application.state.workspace_lock:
             current_settings: Settings = application.state.settings
@@ -370,7 +370,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
 
     @application.get("/api/v1/agent/runs", response_model=list[AgentRunResult], tags=["agent"])
-    async def list_agent_runs() -> list[AgentRunResult]:
+    def list_agent_runs() -> list[AgentRunResult]:
         """List recent agent runs and their statuses."""
         run_manager: RunManager = application.state.run_manager
         return run_manager.list_runs()
@@ -380,7 +380,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response_model=AgentRunResult,
         tags=["agent"],
     )
-    async def get_agent_run(run_id: str) -> AgentRunResult:
+    def get_agent_run(run_id: str) -> AgentRunResult:
         """Retrieve the live state, execution log, and verification status of a run."""
         run_manager: RunManager = application.state.run_manager
         return run_manager.get_run(run_id)
@@ -390,7 +390,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response_model=AgentRunResult,
         tags=["agent"],
     )
-    async def submit_agent_approval(
+    def submit_agent_approval(
         run_id: str, payload: ApprovalDecisionRequest
     ) -> AgentRunResult:
         """Approve or reject a pending high-risk operation and resume/halt safely."""
