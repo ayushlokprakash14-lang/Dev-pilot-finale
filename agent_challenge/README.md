@@ -1,134 +1,141 @@
-# SmartCampus
+# SmartCampus Desktop Management System
 
-## Project Overview
-SmartCampus is a comprehensive, modern Campus Management System designed to streamline academic and administrative operations for educational institutions. It bridges students, faculty, and administration through a centralized digital platform.
-
-## Main Features
-- **Student Information System**: Manage student profiles, admissions, enrollments, and academic histories.
-- **Automated Attendance Tracking**: Real-time attendance logging for classes and lectures with automated reporting.
-- **Timetable & Schedule Management**: Dynamic scheduling for courses, classrooms, and faculty availability.
-- **Fee Management**: Secure online fee payment processing and automated invoicing (Pending).
-- **Examination & Grading**: Comprehensive exam scheduling, gradebook management, and transcript generation (Pending).
-- **Real-time Notifications**: Instant alerts for announcements, deadlines, and grade updates.
-
-## Technology Stack
-- **Backend**: Node.js, Express.js
-- **Frontend**: React.js, Tailwind CSS
-- **Database**: PostgreSQL, Redis (Caching)
-- **Authentication**: JWT, OAuth 2.0
-- **DevOps & Tooling**: Docker, GitHub Actions, Nginx
-
-## Folder Structure
-```text
-smart-campus/
-├── backend/
-│   ├── src/
-│   │   ├── controllers/
-│   │   ├── models/
-│   │   ├── routes/
-│   │   └── server.js
-│   └── package.json
-├── frontend/
-│   ├── src/
-│   │   ├── components/
-│   │   ├── pages/
-│   │   └── App.js
-│   └── package.json
-├── config/
-│   └── settings.json
-└── README.md
-```
-
-## Installation Instructions
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/smartcampus/smart-campus.git
-   cd smart-campus
-   ```
-2. Install backend dependencies:
-   ```bash
-   cd backend
-   npm install
-   ```
-3. Install frontend dependencies:
-   ```bash
-   cd ../frontend
-   npm install
-   ```
-4. Configure environment variables in `.env` files for both backend and frontend.
-5. Start the development servers:
-   - Backend: `npm run dev`
-   - Frontend: `npm start`
-
-## Future Improvements
-- Mobile application for iOS and Android
-- AI-powered student performance analytics and predictive drop-out alerts
-- Integration with biometric scanners for attendance
-- Multi-campus enterprise support with role-based access control
-
-## Project Status
-SmartCampus is currently in prototype development status. Three core modules have been successfully completed (Student Management, Attendance Tracking, and Timetable Management), while three modules remain pending (Fee Management, Examination Management, and Notification System).
+A professional, fully functional desktop application for university campus administration, built with Python, Tkinter, SQLite, and Pytest.
 
 ---
 
-## Python CLI Application (Implemented Campus Management System)
+## 1. Project Structure
 
-The working Python CLI implementation lives in `campus_app/` using the Python standard library and JSON file persistence (`data/`).
-
-### Implemented Application Features
-- **Student Registration**: Register students with validation for ID, name, email, course, and semester, rejecting duplicate student IDs.
-- **View All Students**: List all persisted students from `data/students.json`.
-- **Search Student by ID**: Case-insensitive lookup of any registered student.
-- **Attendance Recording**: Log or update attendance (`PRESENT`, `ABSENT`, `LATE`) with `YYYY-MM-DD` date validation and student existence checks, persisted to `data/attendance.json`.
-- **Attendance Reports**: Generate overall, per-student, or course-filtered summaries with attendance percentage calculation and detailed records.
-- **Timetable Viewing**: Inspect weekly class schedules from `data/timetable.json` with optional filtering by day or course.
-- **Persistent JSON Storage & Error Handling**: Automatic `data/` initialization, safe JSON reads/writes, and menu-driven CLI error recovery.
-
-### Actual Project Structure
 ```text
 agent_challenge/
 ├── campus_app/
 │   ├── __init__.py
 │   ├── __main__.py
-│   ├── cli.py          # Menu-driven command-line interface
-│   ├── main.py         # Application entrypoint
-│   ├── manager.py      # Business logic (students, attendance, reports, timetable)
-│   ├── storage.py      # JSON data models and Database persistence
-│   └── validators.py   # Input validation and domain exceptions
-├── config/
-│   └── settings.json
-├── data/               # Created automatically at runtime (students.json, attendance.json, timetable.json)
-├── tasks/
-│   ├── completed.txt
-│   └── pending.txt
+│   ├── cli.py               # Existing CLI application (fully preserved)
+│   ├── desktop_gui.py       # Tkinter desktop GUI (dashboard, students, attendance, timetable)
+│   ├── desktop_main.py      # Entry point for desktop app
+│   ├── manager.py           # Core business logic layer (CampusManager)
+│   ├── sqlite_storage.py    # SQLite relational database storage backend
+│   ├── storage.py           # JSON storage backend (preserved for CLI/tests)
+│   └── validators.py        # Input validation and custom exceptions
+├── data/
+│   └── smartcampus.db       # Persistent SQLite database file
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py
-│   └── test_campus_app.py
-├── project_report.txt
-└── README.md
+│   ├── test_campus_app.py   # Automated tests for core logic & CLI
+│   └── test_sqlite_desktop.py # Automated tests for SQLite DB, CRUD, and persistence
+├── README.md                # This documentation file
+└── requirements.txt         # Project dependencies
 ```
 
-### Installation Instructions
-The SmartCampus CLI uses only the Python 3.10+ standard library. Only `pytest` is needed to run the automated test suite (already available in the repository `.venv` or via `pip install pytest`).
+---
 
-### Launch Commands (PowerShell)
-From inside `agent_challenge/`:
-```powershell
-..\.venv\Scripts\python.exe -m campus_app
-```
-Or directly via `main.py`:
-```powershell
-..\.venv\Scripts\python.exe campus_app\main.py
+## 2. Features Implemented
+
+1. **Modern Professional Dashboard**:
+   - Application title and sidebar navigation.
+   - Real-time metric cards displaying **Total Registered Students**, **Total Attendance Records**, and **Average Attendance Percentage**.
+   - Recent student registrations summary table.
+
+2. **Student Management**:
+   - Register new students with validation.
+   - View all students in an interactive sortable/filterable table.
+   - Search students dynamically by ID or name.
+   - Edit student information with duplicate ID rejection.
+   - Delete students (with confirmation dialog and cascading attendance record deletion).
+   - Robust input validation for email formats, required fields, and valid semesters (1–8).
+
+3. **Attendance Management**:
+   - Record student attendance selecting student, date (YYYY-MM-DD), status (`PRESENT`, `ABSENT`, `LATE`), and course.
+   - Prevent duplicate attendance entries for the same student on the same date and course (via SQLite unique constraints and UPSERT).
+   - Filter attendance by course.
+   - Real-time calculation of attendance percentages and breakdown counts.
+
+4. **Timetable**:
+   - View weekly timetable entries.
+   - Filter by day of the week and course name/keyword.
+   - Display subject/course, time slot, room, and instructor.
+
+5. **Security & Reliability**:
+   - Parameterized SQL queries preventing SQL injection.
+   - Automatic database schema initialization and default timetable seeding.
+   - Graceful error handling with informative message boxes.
+   - Confirmation dialogs for destructive actions (e.g., student deletion).
+
+---
+
+## 3. Database Schema
+
+The SQLite database (`data/smartcampus.db`) consists of three relational tables:
+
+### `students`
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `student_id` | TEXT | PRIMARY KEY | Unique student identifier |
+| `name` | TEXT | NOT NULL | Full name of the student |
+| `email` | TEXT | NOT NULL | Valid email address |
+| `course` | TEXT | NOT NULL | Enrolled degree course |
+| `semester` | TEXT | NOT NULL | Current semester (1–8) |
+| `created_at` | TIMESTAMP | DEFAULT CURRENT_TIMESTAMP | Registration timestamp |
+
+### `attendance`
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `record_id` | INTEGER | PRIMARY KEY AUTOINCREMENT | Unique record ID |
+| `student_id` | TEXT | NOT NULL, FOREIGN KEY (`students`) ON DELETE CASCADE | Student reference |
+| `date` | TEXT | NOT NULL | Date of attendance (YYYY-MM-DD) |
+| `status` | TEXT | NOT NULL | `PRESENT`, `ABSENT`, or `LATE` |
+| `course` | TEXT | NOT NULL | Course name |
+| | | `UNIQUE(student_id, date, course)` | Prevents duplicate entries |
+
+### `timetable`
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `timetable_id` | INTEGER | PRIMARY KEY AUTOINCREMENT | Unique timetable entry ID |
+| `day` | TEXT | NOT NULL | Day of the week (Monday–Friday) |
+| `time` | TEXT | NOT NULL | Time slot |
+| `course` | TEXT | NOT NULL | Course title |
+| `room` | TEXT | NOT NULL | Classroom/Lab number |
+| `instructor` | TEXT | NOT NULL | Faculty instructor name |
+
+---
+
+## 4. Test Instructions & Automated Results
+
+The automated test suite uses `pytest` and covers student CRUD operations, duplicate rejection, input validation, attendance tracking, duplicate attendance prevention, percentage calculation, timetable retrieval, and database persistence across connection restarts.
+
+### Running Tests
+To run the complete test suite from the repository root:
+```bash
+pytest agent_challenge/tests/
 ```
 
-### Test Execution Command (PowerShell)
-From inside `agent_challenge/`:
-```powershell
-..\.venv\Scripts\pytest.exe -v
-```
-Or from the repository root (`DevPilot/`):
-```powershell
-.venv\Scripts\pytest.exe -v agent_challenge\tests
+### Test Coverage Summary
+- `test_register_view_and_search_students`: Verified.
+- `test_duplicate_student_id_rejection`: Verified.
+- `test_register_student_rejects_invalid_inputs`: Verified.
+- `test_sqlite_attendance_recording_and_percentage`: Verified.
+- `test_sqlite_timetable_retrieval`: Verified.
+- `test_sqlite_persistence_across_reopen`: Verified.
+- `test_cli_menu_end_to_end_and_error_recovery`: Verified (CLI fully preserved and working).
+
+---
+
+## 5. Exact Launch Commands
+
+### Launch Desktop Application:
+```bash
+python agent_challenge/campus_app/desktop_main.py
 ```
 
+### Launch CLI Application (Preserved):
+```bash
+python agent_challenge/campus_app/main.py
+```
+
+---
+
+## 6. Known Limitations
+- The desktop GUI runs as a local Tkinter desktop application (requires a graphical display environment).
+- Timetable records are currently managed via the pre-seeded default relational schema and filtering (custom timetable CRUD is planned for version 2.1).
