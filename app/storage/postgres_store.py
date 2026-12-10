@@ -398,9 +398,19 @@ class PostgresRunStore:
                         ),
                     )
 
+        import json
+        from app.agent.store import log_history_persistence_diagnostics
+
+        log_history_persistence_diagnostics(
+            "persist",
+            backend="postgres",
+            run_id=session.run_id,
+            history_items=json.loads(fields["history_json"]),
+        )
+
     def get_session(self, run_id: str) -> AgentSession | None:
         """Load an AgentSession by run_id."""
-        from app.agent.store import deserialize_session_row
+        from app.agent.store import deserialize_session_row, log_history_persistence_diagnostics
 
         self._ensure_schema()
         with self._connect() as conn:
@@ -408,7 +418,16 @@ class PostgresRunStore:
                 "SELECT * FROM runs WHERE run_id = %s",
                 (run_id,),
             ).fetchone()
-            return deserialize_session_row(row) if row is not None else None
+            if row is None:
+                return None
+            session = deserialize_session_row(row)
+            log_history_persistence_diagnostics(
+                "load",
+                backend="postgres",
+                run_id=session.run_id,
+                history_items=session.history,
+            )
+            return session
 
     def get_snapshot(self, run_id: str) -> AgentRunResult | None:
         """Load a read-only AgentRunResult snapshot by run_id."""

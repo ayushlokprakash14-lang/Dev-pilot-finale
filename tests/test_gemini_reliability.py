@@ -1,6 +1,8 @@
 """Phase 4 Gemini reliability tests: auth errors, rate limits, malformed output, and secret safety."""
 
+import base64
 import logging
+import os
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -535,3 +537,260 @@ def test_gemini_corrupted_payload_fails_cleanly_and_bounded_history_pairs(tmp_pa
     tail_after_summary = bounded[2:]
     if tail_after_summary:
         assert tail_after_summary[0].role != "tool"
+
+
+def test_exact_create_file_read_file_verify_sequence_preserves_signature_local_and_serverless_sqlite(
+    tmp_path, caplog
+) -> None:
+    """Reproduce user request -> create_file -> read_file -> verify locally & via serverless SQLite reloads."""
+    from app.agent.store import SQLiteRunStore
+
+    api_secret = "AIzaExactCreateReadSecretKey1234567890"
+    sig_create = b"\x11\x22create-file-signature\x33\x44"
+    sig_read = b"\x55\x66read-file-signature\x77\x88"
+    objective = (
+        "Create a file named DESKPILOT_TEST.md in the current workspace.\n\n"
+        "Write the following information:\n"
+        "- Project: DeskPilot\n"
+        "- Environment: Vercel Cloud\n"
+        "- Test: Workspace file creation\n"
+        "- Purpose: Verify agent execution and file persistence.\n\n"
+        "After creating the file, read it back and verify that all contents match the requested information.\n\n"
+        "Do not modify or delete existing files."
+    )
+    expected_md = (
+        "- Project: DeskPilot\n"
+        "- Environment: Vercel Cloud\n"
+        "- Test: Workspace file creation\n"
+        "- Purpose: Verify agent execution and file persistence.\n"
+    )
+
+    def _build_responses():
+        plan_resp = SimpleNamespace(
+            parsed=ExecutionPlan(
+                summary="Create DESKPILOT_TEST.md and verify by reading it back.",
+                steps=["Create DESKPILOT_TEST.md", "Read back DESKPILOT_TEST.md"],
+                expected_outcomes=["DESKPILOT_TEST.md"],
+            ),
+            candidates=[],
+        )
+        create_resp = SimpleNamespace(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    id="fc_create_1",
+                                    name="create_file",
+                                    args={"path": "DESKPILOT_TEST.md", "content": expected_md},
+                                ),
+                                thought_signature=sig_create,
+                            )
+                        ],
+                    )
+                )
+            ],
+            function_calls=[
+                types.FunctionCall(
+                    id="fc_create_1",
+                    name="create_file",
+                    args={"path": "DESKPILOT_TEST.md", "content": expected_md},
+                )
+            ],
+        )
+        read_resp = SimpleNamespace(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    id="fc_read_2",
+                                    name="read_file",
+                                    args={"path": "DESKPILOT_TEST.md"},
+                                ),
+                                thought_signature=sig_read,
+                            )
+                        ],
+                    )
+                )
+            ],
+            function_calls=[
+                types.FunctionCall(
+                    id="fc_read_2",
+                    name="read_file",
+                    args={"path": "DESKPILOT_TEST.md"},
+                )
+            ],
+        )
+        done_resp = SimpleNamespace(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part.from_text(text="Created and verified DESKPILOT_TEST.md.")],
+                    )
+                )
+            ],
+            function_calls=[],
+        )
+        return [plan_resp, create_resp, read_resp, done_resp]
+
+    # 1. Local orchestrator execution path
+    ws_local = tmp_path / "ws_local"
+    ws_local.mkdir()
+    local_calls: list[dict[str, object]] = []
+    local_outcomes = _build_responses()
+
+    class _LocalModels:
+        def generate_content(self, *, model: str, contents: object, config: object = None) -> object:
+            local_calls.append({"model": model, "contents": contents, "config": config})
+            return local_outcomes.pop(0)
+
+    settings_local = Settings(
+        _env_file=None,
+        workspace_root=ws_local,
+        gemini_api_key=api_secret,
+        gemini_retry_backoff_seconds=0.0,
+    )
+    policy_local = SecurityPolicy(workspace_guard=WorkspaceGuard(ws_local))
+    planner_local = GeminiPlanner(
+        settings=settings_local,
+        client=SimpleNamespace(models=_LocalModels()),
+    )
+    local_res = AgentOrchestrator(
+        settings=settings_local,
+        tool_registry=create_default_tool_registry(policy_local),
+        security_policy=policy_local,
+        planner=planner_local,
+    ).run(objective)
+
+    assert local_res.status == AgentState.COMPLETED
+    assert local_res.verified is True
+    assert (ws_local / "DESKPILOT_TEST.md").read_text(encoding="utf-8") == expected_md
+    assert [c.function_response.id for c in [p for p in local_calls[2]["contents"][2].parts]] == ["fc_create_1"]
+    assert local_calls[2]["contents"][1].parts[0].thought_signature == sig_create
+
+    # 2. Serverless SQLite cold-instance execution path via FastAPI /step
+    ws_srv = tmp_path / "ws_srv"
+    ws_srv.mkdir()
+    db_path = tmp_path / "srv_exact.db"
+    ws_cfg_path = tmp_path / "srv_ws.json"
+    srv_responses = _build_responses()
+    srv_outbound: list[Any] = []
+
+    def _build_serverless_app(resp: object):
+        cfg = Settings(
+            _env_file=None,
+            workspace_root=ws_srv,
+            run_db_path=db_path,
+            workspace_config_path=ws_cfg_path,
+            execution_mode="serverless",
+            gemini_api_key=api_secret,
+            gemini_retry_backoff_seconds=0.0,
+        )
+        app_instance = create_app(cfg, run_store_override=SQLiteRunStore(db_path))
+
+        class _StepModels:
+            def generate_content(self, *, model: str, contents: object, config: object = None) -> object:
+                srv_outbound.append(contents)
+                return resp
+
+        app_instance.state.planner_factory = lambda s: GeminiPlanner(
+            settings=s,
+            client=SimpleNamespace(models=_StepModels()),
+        )
+        return app_instance
+
+    with caplog.at_level("INFO"):
+        with TestClient(_build_serverless_app(srv_responses[0])) as client_plan:
+            run_id = client_plan.post("/api/v1/agent/runs", json={"objective": objective}).json()["run_id"]
+            assert client_plan.post(f"/api/v1/agent/runs/{run_id}/step").json()["status"] == "executing"
+
+        with TestClient(_build_serverless_app(srv_responses[1])) as client_create:
+            step_create = client_create.post(f"/api/v1/agent/runs/{run_id}/step").json()
+            assert step_create["status"] == "executing"
+            assert (ws_srv / "DESKPILOT_TEST.md").exists()
+
+        with TestClient(_build_serverless_app(srv_responses[2])) as client_read:
+            step_read = client_read.post(f"/api/v1/agent/runs/{run_id}/step").json()
+            assert step_read["status"] == "executing"
+
+        with TestClient(_build_serverless_app(srv_responses[3])) as client_done:
+            final_srv = client_done.post(f"/api/v1/agent/runs/{run_id}/step").json()
+            assert final_srv["status"] == "completed"
+            assert final_srv["verified"] is True
+
+    # Verify outbound turn after create_file reload retains signature, payload source, and call_id pairing
+    turn_after_create = srv_outbound[2]
+    assert turn_after_create[1].role == "model"
+    assert turn_after_create[1].parts[0].function_call.name == "create_file"
+    assert turn_after_create[1].parts[0].thought_signature == sig_create
+    assert turn_after_create[2].role == "user"
+    assert turn_after_create[2].parts[0].function_response.name == "create_file"
+    assert turn_after_create[2].parts[0].function_response.id == "fc_create_1"
+
+    # Verify Stage A-E diagnostics logged cleanly without leaking signatures or secrets
+    for marker in (
+        "Stage A SDK response received",
+        "Stage B ConversationMessage appended",
+        "Stage C persisted conversation history",
+        "Stage D loaded conversation history",
+        "Stage E outbound Gemini request",
+        "paired_fr_parts=1",
+        "model_sources=payload",
+    ):
+        assert marker in caplog.text
+    assert api_secret not in caplog.text
+    assert base64.b64encode(sig_create).decode("ascii") not in caplog.text
+    assert base64.b64encode(sig_read).decode("ascii") not in caplog.text
+
+
+@pytest.mark.skipif(
+    os.getenv("DEVPILOT_RUN_LIVE_GEMINI_TESTS") != "1"
+    or not Settings().is_gemini_configured,
+    reason="Manual live Gemini integration test; set DEVPILOT_RUN_LIVE_GEMINI_TESTS=1 with DEVPILOT_GEMINI_API_KEY.",
+)
+def test_live_gemini_multi_turn_create_read_verify_manual(tmp_path) -> None:
+    """Manual live Gemini API check exercising create_file -> read_file -> verify across /step reloads."""
+    from app.agent.store import SQLiteRunStore
+
+    base = Settings()
+    ws = tmp_path / "live_ws"
+    ws.mkdir()
+    db_path = tmp_path / "live_runs.db"
+    cfg = Settings(
+        _env_file=None,
+        workspace_root=ws,
+        run_db_path=db_path,
+        workspace_config_path=tmp_path / "live_ws.json",
+        execution_mode="serverless",
+        gemini_api_key=base.gemini_api_key,
+        gemini_model=base.gemini_model,
+    )
+    objective = (
+        "Create a file named DESKPILOT_TEST.md in the current workspace.\n\n"
+        "Write the following information:\n"
+        "- Project: DeskPilot\n"
+        "- Environment: Vercel Cloud\n"
+        "- Test: Workspace file creation\n"
+        "- Purpose: Verify agent execution and file persistence.\n\n"
+        "After creating the file, read it back and verify that all contents match the requested information.\n\n"
+        "Do not modify or delete existing files."
+    )
+    app_instance = create_app(cfg, run_store_override=SQLiteRunStore(db_path))
+    with TestClient(app_instance) as client:
+        run_id = client.post("/api/v1/agent/runs", json={"objective": objective}).json()["run_id"]
+        final = {}
+        for _ in range(8):
+            final = client.post(f"/api/v1/agent/runs/{run_id}/step").json()
+            if final["status"] in {"completed", "failed", "interrupted", "awaiting_approval"}:
+                break
+        assert final.get("status") == "completed", f"Live run failed: {final.get('error')}"
+        assert final.get("verified") is True
+        content = (ws / "DESKPILOT_TEST.md").read_text(encoding="utf-8")
+        assert "DeskPilot" in content
+        assert "Vercel Cloud" in content

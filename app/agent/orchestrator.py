@@ -22,6 +22,8 @@ from app.agent.llm import (
     PlannedToolCall,
     PlannerTurn,
     ToolObservation,
+    count_content_parts,
+    summarize_content_signatures,
 )
 from app.config import Settings
 from app.models.errors import (
@@ -521,6 +523,7 @@ class AgentOrchestrator:
                 return (
                     ToolObservation(
                         tool_name=call.name,
+                        call_id=call.call_id,
                         arguments=call.arguments,
                         success=False,
                         error_code="DUPLICATE_OPERATION_PREVENTED",
@@ -548,6 +551,7 @@ class AgentOrchestrator:
             return (
                 ToolObservation(
                     tool_name=call.name,
+                    call_id=call.call_id,
                     arguments=call.arguments,
                     success=True,
                     output=cached_output,
@@ -593,6 +597,7 @@ class AgentOrchestrator:
                 return (
                     ToolObservation(
                         tool_name=call.name,
+                        call_id=call.call_id,
                         arguments=call.arguments,
                         success=True,
                         output=output,
@@ -656,6 +661,7 @@ class AgentOrchestrator:
                 return (
                     ToolObservation(
                         tool_name=call.name,
+                        call_id=call.call_id,
                         arguments=call.arguments,
                         success=False,
                         error_code=exc.error_code,
@@ -759,6 +765,7 @@ class AgentOrchestrator:
                 observations.append(
                     ToolObservation(
                         tool_name=call.name,
+                        call_id=call.call_id,
                         arguments=call.arguments,
                         success=False,
                         error_code="PARALLEL_MUTATION_CONFLICT",
@@ -990,14 +997,26 @@ class AgentOrchestrator:
                 on_update=on_update,
             )
 
-        session.history.append(
-            ConversationMessage(
-                role="model",
-                text=intent_summary,
-                tool_calls=turn.tool_calls,
-                raw_model_content=turn.raw_model_content,
-                raw_model_content_payload=turn.raw_model_content_payload,
-            )
+        model_msg = ConversationMessage(
+            role="model",
+            text=intent_summary,
+            tool_calls=turn.tool_calls,
+            raw_model_content=turn.raw_model_content,
+            raw_model_content_payload=turn.raw_model_content_payload,
+        )
+        session.history.append(model_msg)
+        diag_source = model_msg.raw_model_content or model_msg.raw_model_content_payload
+        msg_parts = count_content_parts(diag_source) if diag_source is not None else len(turn.tool_calls)
+        msg_fc, msg_signed = summarize_content_signatures(diag_source)
+        logger.info(
+            "Stage B ConversationMessage appended: run_id=%s contents=1 parts=%d "
+            "function_call_parts=%d signed_fc_parts=%d raw_present=%s payload_present=%s",
+            session.run_id,
+            msg_parts,
+            msg_fc,
+            msg_signed,
+            model_msg.raw_model_content is not None,
+            model_msg.raw_model_content_payload is not None,
         )
 
         if turn.is_complete or not turn.tool_calls:

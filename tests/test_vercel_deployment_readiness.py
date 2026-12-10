@@ -1008,3 +1008,192 @@ def test_postgres_serverless_list_files_to_planner_turn_preserves_thought_signat
     assert len(model_contents) == 1
     assert model_contents[0].parts[0].function_call.name == "list_files"
     assert model_contents[0].parts[0].thought_signature == sig_bytes
+
+
+def test_postgres_serverless_create_file_then_read_file_preserves_signature_and_verifies(
+    caplog,
+) -> None:
+    """Exact create_file -> functionResponse -> Postgres reload -> read_file -> verify sequence."""
+    import base64
+    from types import SimpleNamespace
+    from google.genai import types
+    from app.agent.llm import ExecutionPlan, GeminiPlanner, sdk_supports_thought_signatures
+
+    assert sdk_supports_thought_signatures() is True
+    sig_create = b"\x02create-desk-pilot-sig\x03"
+    sig_read = b"\x04read-desk-pilot-sig\x05"
+    expected_md = (
+        "- Project: DeskPilot\n"
+        "- Environment: Vercel Cloud\n"
+        "- Test: Workspace file creation\n"
+        "- Purpose: Verify agent execution and file persistence.\n"
+    )
+    objective = (
+        "Create a file named DESKPILOT_TEST.md in the current workspace.\n\n"
+        "Write the following information:\n"
+        f"{expected_md}\n"
+        "After creating the file, read it back and verify that all contents match the requested information.\n\n"
+        "Do not modify or delete existing files."
+    )
+
+    shared_db: dict[str, Any] = {
+        "runs": {},
+        "approval_tokens": {},
+        "workspaces": {},
+        "workspace_settings": {},
+        "workspace_files": {},
+    }
+    store_1 = PostgresRunStore(
+        "postgresql://user:dbpass@db.local:5432/devpilot",
+        connection_factory=lambda: FakePsycopgConnection(shared_db),
+    )
+    store_2 = PostgresRunStore(
+        "postgresql://user:dbpass@db.local:5432/devpilot",
+        connection_factory=lambda: FakePsycopgConnection(shared_db),
+    )
+
+    plan_resp = SimpleNamespace(
+        parsed=ExecutionPlan(
+            summary="Create DESKPILOT_TEST.md and verify its contents by reading it back.",
+            steps=["Create DESKPILOT_TEST.md", "Read DESKPILOT_TEST.md"],
+            expected_outcomes=["DESKPILOT_TEST.md"],
+        ),
+        candidates=[],
+    )
+    create_resp = SimpleNamespace(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                id="pg_fc_1",
+                                name="create_file",
+                                args={"path": "DESKPILOT_TEST.md", "content": expected_md},
+                            ),
+                            thought_signature=sig_create,
+                        )
+                    ],
+                )
+            )
+        ],
+        function_calls=[
+            types.FunctionCall(
+                id="pg_fc_1",
+                name="create_file",
+                args={"path": "DESKPILOT_TEST.md", "content": expected_md},
+            )
+        ],
+    )
+    read_resp = SimpleNamespace(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                id="pg_fc_2",
+                                name="read_file",
+                                args={"path": "DESKPILOT_TEST.md"},
+                            ),
+                            thought_signature=sig_read,
+                        )
+                    ],
+                )
+            )
+        ],
+        function_calls=[
+            types.FunctionCall(
+                id="pg_fc_2",
+                name="read_file",
+                args={"path": "DESKPILOT_TEST.md"},
+            )
+        ],
+    )
+    done_resp = SimpleNamespace(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text="DESKPILOT_TEST.md verified.")],
+                )
+            )
+        ],
+        function_calls=[],
+    )
+
+    captured_contents: list[Any] = []
+
+    def _make_cold_app(run_store: PostgresRunStore, resp: Any) -> Any:
+        cfg = Settings(
+            _env_file=None,
+            database_url="postgresql://user:dbpass@db.local:5432/devpilot",
+            storage_backend="postgres",
+            execution_mode="serverless",
+            gemini_api_key="AIzaFakePgColdSecretKey1234567890",
+            gemini_retry_backoff_seconds=0.0,
+        )
+        application = create_app(cfg, run_store_override=run_store)
+
+        class _Models:
+            def generate_content(self, *, model: str, contents: object, config: object = None) -> object:
+                captured_contents.append(contents)
+                return resp
+
+        application.state.planner_factory = lambda s: GeminiPlanner(
+            settings=s,
+            client=SimpleNamespace(models=_Models()),
+        )
+        return application
+
+    with caplog.at_level("INFO"):
+        with TestClient(_make_cold_app(store_1, plan_resp)) as c_plan:
+            run_id = c_plan.post("/api/v1/agent/runs", json={"objective": objective}).json()["run_id"]
+            assert c_plan.post(f"/api/v1/agent/runs/{run_id}/step").json()["status"] == "executing"
+
+        with TestClient(_make_cold_app(store_1, create_resp)) as c_create:
+            assert c_create.post(f"/api/v1/agent/runs/{run_id}/step").json()["status"] == "executing"
+
+        with TestClient(_make_cold_app(store_2, read_resp)) as c_read:
+            assert c_read.post(f"/api/v1/agent/runs/{run_id}/step").json()["status"] == "executing"
+
+        with TestClient(_make_cold_app(store_2, done_resp)) as c_done:
+            final = c_done.post(f"/api/v1/agent/runs/{run_id}/step").json()
+            assert final["status"] == "completed"
+            assert final["verified"] is True
+
+        with TestClient(_make_cold_app(store_2, done_resp)) as c_check:
+            file_resp = c_check.get("/api/v1/workspace/file", params={"path": "DESKPILOT_TEST.md"})
+            assert file_resp.status_code == 200
+            assert file_resp.json()["content"] == expected_md.rstrip("\n")
+
+    # Verify turn after create_file reload and final turn preserve exact signatures and paired IDs
+    turn_after_create = captured_contents[2]
+    assert turn_after_create[1].parts[0].function_call.name == "create_file"
+    assert turn_after_create[1].parts[0].thought_signature == sig_create
+    assert turn_after_create[2].parts[0].function_response.name == "create_file"
+    assert turn_after_create[2].parts[0].function_response.id == "pg_fc_1"
+
+    turn_after_read = captured_contents[3]
+    assert turn_after_read[3].parts[0].function_call.name == "read_file"
+    assert turn_after_read[3].parts[0].thought_signature == sig_read
+    assert turn_after_read[4].parts[0].function_response.name == "read_file"
+    assert turn_after_read[4].parts[0].function_response.id == "pg_fc_2"
+
+    assert "Stage C persisted conversation history (postgres)" in caplog.text
+    assert "Stage D loaded conversation history (postgres)" in caplog.text
+    assert "Stage E outbound Gemini request" in caplog.text
+    assert "AIzaFakePgColdSecretKey1234567890" not in caplog.text
+    assert base64.b64encode(sig_create).decode("ascii") not in caplog.text
+    assert base64.b64encode(sig_read).decode("ascii") not in caplog.text
+
+
+def test_requirements_pin_thought_signature_compatible_google_genai() -> None:
+    """Verify requirements.txt pins google-genai >=1.75.0 so Vercel cannot install legacy 1.x builds."""
+    from app.agent.llm import sdk_supports_thought_signatures
+
+    req_text = Path("requirements.txt").read_text(encoding="utf-8")
+    assert "google-genai>=1.75.0,<2.0.0" in req_text
+    assert sdk_supports_thought_signatures() is True

@@ -2,17 +2,98 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Sequence
 
 from app.agent.context import ContextManager
-from app.agent.llm import ConversationMessage, ExecutionPlan, PlannedToolCall, ToolObservation
+from app.agent.llm import (
+    ConversationMessage,
+    ExecutionPlan,
+    PlannedToolCall,
+    ToolObservation,
+    count_content_parts,
+    summarize_content_signatures,
+)
 from app.agent.orchestrator import AgentRunResult, AgentSession, AgentState, ExecutionLogEntry
 from app.models.errors import DevPilotError
 from app.security.policy import redact_secrets
 from app.verification import FileExpectation, VerificationResult
+
+logger = logging.getLogger("devpilot.store")
+
+
+def log_history_persistence_diagnostics(
+    stage: Literal["persist", "load"],
+    *,
+    backend: str,
+    run_id: str,
+    history_items: Sequence[Any],
+) -> None:
+    """Emit non-sensitive Stage C (persist) and Stage D (load) conversation signature diagnostics."""
+    contents = len(history_items)
+    total_parts = 0
+    total_fc = 0
+    signed_fc = 0
+    payload_turns = 0
+    fallback_turns = 0
+    paired_fr_turns = 0
+    last_had_fc = False
+
+    for item in history_items:
+        if isinstance(item, Mapping):
+            role = item.get("role")
+            payload = item.get("raw_model_content_payload")
+            tool_calls = item.get("tool_calls") or []
+            tool_results = item.get("tool_results") or []
+            text = item.get("text")
+        else:
+            role = getattr(item, "role", None)
+            payload = getattr(item, "raw_model_content_payload", None)
+            tool_calls = getattr(item, "tool_calls", None) or []
+            tool_results = getattr(item, "tool_results", None) or []
+            text = getattr(item, "text", None)
+
+        if role == "model":
+            if payload is not None:
+                payload_turns += 1
+                total_parts += count_content_parts(payload)
+                fc_count, signed_count = summarize_content_signatures(payload)
+                total_fc += fc_count
+                signed_fc += signed_count
+                last_had_fc = fc_count > 0 or bool(tool_calls)
+            else:
+                total_parts += (1 if text else 0) + len(tool_calls)
+                total_fc += len(tool_calls)
+                if tool_calls:
+                    fallback_turns += 1
+                last_had_fc = bool(tool_calls)
+        elif role == "tool":
+            total_parts += len(tool_results)
+            if last_had_fc and tool_results:
+                paired_fr_turns += 1
+            last_had_fc = False
+        else:
+            total_parts += 1
+            last_had_fc = False
+
+    stage_label = "Stage C persisted" if stage == "persist" else "Stage D loaded"
+    logger.info(
+        "%s conversation history (%s): run_id=%s contents=%d parts=%d function_call_parts=%d "
+        "signed_fc_parts=%d payload_turns=%d fallback_turns=%d paired_fr_turns=%d",
+        stage_label,
+        backend,
+        run_id,
+        contents,
+        total_parts,
+        total_fc,
+        signed_fc,
+        payload_turns,
+        fallback_turns,
+        paired_fr_turns,
+    )
 
 _ACTIVE_STATE_VALUES: tuple[str, ...] = (
     AgentState.PENDING.value,
@@ -276,6 +357,13 @@ class SQLiteRunStore:
                             ),
                         )
 
+        log_history_persistence_diagnostics(
+            "persist",
+            backend="sqlite",
+            run_id=session.run_id,
+            history_items=json.loads(history_json),
+        )
+
     def get_session(self, run_id: str) -> AgentSession | None:
         """Load a persisted AgentSession by run_id."""
         with self._lock:
@@ -285,7 +373,14 @@ class SQLiteRunStore:
                 ).fetchone()
                 if row is None:
                     return None
-                return self._row_to_session(row)
+                session = self._row_to_session(row)
+                log_history_persistence_diagnostics(
+                    "load",
+                    backend="sqlite",
+                    run_id=session.run_id,
+                    history_items=session.history,
+                )
+                return session
 
     def get_snapshot(self, run_id: str) -> AgentRunResult | None:
         """Load a read-only AgentRunResult snapshot by run_id."""

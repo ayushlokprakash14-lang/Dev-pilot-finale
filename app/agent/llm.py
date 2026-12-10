@@ -17,6 +17,48 @@ from app.tools.registry import ToolMetadata
 logger = logging.getLogger("devpilot.planner")
 
 
+def summarize_content_signatures(content: Any) -> tuple[int, int]:
+    """Return (function_call_parts, signed_function_call_parts) for a Content object or dict."""
+    if content is None:
+        return 0, 0
+    if isinstance(content, Mapping):
+        parts = content.get("parts") or []
+    else:
+        parts = getattr(content, "parts", None) or []
+    total_fc = 0
+    signed_fc = 0
+    for part in parts:
+        if isinstance(part, Mapping):
+            fc = part.get("function_call") or part.get("functionCall")
+            sig = part.get("thought_signature") or part.get("thoughtSignature")
+        else:
+            fc = getattr(part, "function_call", None)
+            sig = getattr(part, "thought_signature", None)
+        if fc is not None:
+            total_fc += 1
+            if sig:
+                signed_fc += 1
+    return total_fc, signed_fc
+
+
+def count_content_parts(content: Any) -> int:
+    """Return number of parts on a Content object or dict."""
+    if content is None:
+        return 0
+    if isinstance(content, Mapping):
+        parts = content.get("parts") or []
+    else:
+        parts = getattr(content, "parts", None) or []
+    return len(parts)
+
+
+def sdk_supports_thought_signatures() -> bool:
+    """Verify the installed google-genai SDK exposes Part.thought_signature."""
+    part_cls = getattr(types, "Part", None)
+    fields = getattr(part_cls, "model_fields", None)
+    return isinstance(fields, Mapping) and "thought_signature" in fields
+
+
 class ExecutionPlan(BaseModel):
     """Structured plan created before tool execution begins (or revised during recovery)."""
 
@@ -34,12 +76,14 @@ class PlannedToolCall(BaseModel):
     name: str = Field(min_length=1)
     arguments: dict[str, Any] = Field(default_factory=dict)
     rationale: str | None = None
+    call_id: str | None = None
 
 
 class ToolObservation(BaseModel):
     """Result of executing a single tool call, returned to the planner."""
 
     tool_name: str
+    call_id: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
     success: bool
     output: dict[str, Any] | None = None
@@ -61,15 +105,30 @@ class ConversationMessage(BaseModel):
     def _dump_raw_content(raw_content: Any) -> dict[str, Any] | None:
         if raw_content is None:
             return None
-        model_dump = getattr(raw_content, "model_dump", None)
-        if callable(model_dump):
-            try:
-                dumped = model_dump(mode="json", exclude_none=True)
-                return dumped if isinstance(dumped, dict) else None
-            except Exception:
-                return None
+        for serializer_name, kwargs in (
+            ("model_dump", {"mode": "json", "exclude_none": True}),
+            ("to_json_dict", {}),
+        ):
+            serializer = getattr(raw_content, serializer_name, None)
+            if callable(serializer):
+                try:
+                    dumped = serializer(**kwargs)
+                    if isinstance(dumped, dict):
+                        return dumped
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to serialize Gemini Content via %s (%s)",
+                        serializer_name,
+                        type(exc).__name__,
+                    )
         if isinstance(raw_content, Mapping):
             return dict(raw_content)
+        fc_count, _ = summarize_content_signatures(raw_content)
+        if fc_count > 0:
+            logger.error(
+                "Gemini Content with %d functionCall part(s) could not be serialized to raw_model_content_payload",
+                fc_count,
+            )
         return None
 
     def model_post_init(self, __context: Any) -> None:
@@ -179,6 +238,11 @@ class GeminiPlanner(AgentPlanner):
             if not settings.is_gemini_configured or settings.gemini_api_key is None:
                 raise ConfigurationError(
                     "Gemini API key is not configured. Set DEVPILOT_GEMINI_API_KEY in environment variables."
+                )
+            if not sdk_supports_thought_signatures():
+                raise ConfigurationError(
+                    "Installed google-genai SDK does not expose Part.thought_signature; "
+                    "upgrade to google-genai>=1.75.0."
                 )
             timeout_ms = int(settings.gemini_timeout_seconds * 1000)
             self._client = genai.Client(
@@ -332,50 +396,76 @@ class GeminiPlanner(AgentPlanner):
     @staticmethod
     def _count_content_signatures(content: Any) -> tuple[int, int]:
         """Return (total_function_call_parts, signed_function_call_parts) without reading values."""
-        parts = getattr(content, "parts", None) or []
-        total_fc = 0
-        signed_fc = 0
-        for part in parts:
-            if getattr(part, "function_call", None) is not None:
-                total_fc += 1
-                sig = getattr(part, "thought_signature", None)
-                if sig:
-                    signed_fc += 1
-        return total_fc, signed_fc
+        return summarize_content_signatures(content)
 
     @classmethod
     def _inspect_and_log_outbound_contents(
         cls, contents: list[types.Content], sources: list[str]
     ) -> None:
-        """Emit non-sensitive diagnostic logs verifying functionCall thought_signature integrity."""
+        """Emit non-sensitive diagnostic logs verifying functionCall thought_signature and pairing integrity."""
+        total_parts = 0
         total_fc = 0
         signed_fc = 0
+        total_fr = 0
+        paired_fr = 0
+        unpaired_fr = 0
         missing_positions: list[str] = []
+        pending_fc_names: list[str] = []
         for idx, content in enumerate(contents):
-            if getattr(content, "role", None) != "model":
-                continue
+            role = getattr(content, "role", None)
             parts = getattr(content, "parts", None) or []
-            for part_idx, part in enumerate(parts):
-                fc = getattr(part, "function_call", None)
-                if fc is not None:
-                    total_fc += 1
-                    if getattr(part, "thought_signature", None):
-                        signed_fc += 1
-                    else:
+            total_parts += len(parts)
+            if role == "model":
+                pending_fc_names = []
+                for part_idx, part in enumerate(parts):
+                    fc = getattr(part, "function_call", None)
+                    if fc is not None:
+                        total_fc += 1
                         fc_name = getattr(fc, "name", None) or "unknown"
-                        missing_positions.append(f"pos={idx + 1}:part={part_idx}:{fc_name}")
+                        pending_fc_names.append(fc_name)
+                        if getattr(part, "thought_signature", None):
+                            signed_fc += 1
+                        else:
+                            missing_positions.append(f"pos={idx + 1}:part={part_idx}:{fc_name}")
+            elif role == "user":
+                fr_parts = [
+                    getattr(part, "function_response", None)
+                    for part in parts
+                    if getattr(part, "function_response", None) is not None
+                ]
+                if fr_parts:
+                    remaining_expected = list(pending_fc_names)
+                    for fr in fr_parts:
+                        total_fr += 1
+                        fr_name = getattr(fr, "name", None)
+                        if fr_name and fr_name in remaining_expected:
+                            remaining_expected.remove(fr_name)
+                            paired_fr += 1
+                        else:
+                            unpaired_fr += 1
+                    pending_fc_names = remaining_expected
 
         logger.info(
-            "Gemini request contents prepared: turns=%d model_fc_parts=%d signed_fc_parts=%d model_sources=%s",
+            "Stage E outbound Gemini request: contents=%d parts=%d model_fc_parts=%d "
+            "signed_fc_parts=%d fr_parts=%d paired_fr_parts=%d unpaired_fr_parts=%d model_sources=%s",
             len(contents),
+            total_parts,
             total_fc,
             signed_fc,
+            total_fr,
+            paired_fr,
+            unpaired_fr,
             ",".join(sources) if sources else "none",
         )
         if missing_positions:
             logger.warning(
                 "Gemini outbound history contains unsigned functionCall parts (%s)",
                 ", ".join(missing_positions),
+            )
+        if unpaired_fr:
+            logger.warning(
+                "Gemini outbound history contains %d unpaired functionResponse part(s)",
+                unpaired_fr,
             )
 
     @staticmethod
@@ -463,12 +553,23 @@ class GeminiPlanner(AgentPlanner):
                             "error": obs.error_message or "Tool execution failed.",
                         }
                     )
-                    parts.append(
-                        types.Part.from_function_response(
-                            name=obs.tool_name,
-                            response=payload,
+                    if obs.call_id:
+                        parts.append(
+                            types.Part(
+                                function_response=types.FunctionResponse(
+                                    name=obs.tool_name,
+                                    response=payload,
+                                    id=obs.call_id,
+                                )
+                            )
                         )
-                    )
+                    else:
+                        parts.append(
+                            types.Part.from_function_response(
+                                name=obs.tool_name,
+                                response=payload,
+                            )
+                        )
                 contents.append(types.Content(role="user", parts=parts))
         return contents, model_sources
 
@@ -607,12 +708,18 @@ class GeminiPlanner(AgentPlanner):
             )
             if candidate_content is not None:
                 resp_fc, resp_signed = self._count_content_signatures(candidate_content)
-                resp_parts = len(getattr(candidate_content, "parts", None) or [])
+                resp_parts = count_content_parts(candidate_content)
                 logger.info(
-                    "Gemini response received: parts=%d function_call_parts=%d signed_fc_parts=%d",
+                    "Stage A SDK response received: contents=1 parts=%d function_call_parts=%d "
+                    "signed_fc_parts=%d raw_content_present=True",
                     resp_parts,
                     resp_fc,
                     resp_signed,
+                )
+            else:
+                logger.info(
+                    "Stage A SDK response received: contents=0 parts=0 function_call_parts=0 "
+                    "signed_fc_parts=0 raw_content_present=False"
                 )
             text_output = (
                 self._extract_text_parts(candidate_content)
@@ -639,11 +746,14 @@ class GeminiPlanner(AgentPlanner):
                         f"Gemini returned malformed arguments for tool '{call_name}'.",
                         error_code="PLANNER_INVALID_RESPONSE",
                     )
+                raw_call_id = getattr(call, "id", None)
+                call_id = raw_call_id.strip() if isinstance(raw_call_id, str) and raw_call_id.strip() else None
                 planned_calls.append(
                     PlannedToolCall(
                         name=call_name.strip(),
                         arguments=args_dict,
                         rationale=text_output or None,
+                        call_id=call_id,
                     )
                 )
 
