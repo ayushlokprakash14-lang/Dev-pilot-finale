@@ -125,8 +125,7 @@ class SQLiteRunStore:
 
     @staticmethod
     def _scrub_json(value: Any, extra_secrets: tuple[str, ...]) -> str:
-        raw = json.dumps(value, default=str)
-        return redact_secrets(raw, extra_secrets=extra_secrets)
+        return _scrub_json_payload(value, extra_secrets)
 
     @staticmethod
     def _scrub_text(value: str | None, extra_secrets: tuple[str, ...]) -> str | None:
@@ -472,8 +471,31 @@ class SQLiteRunStore:
                 return cursor.rowcount
 
 
+_OPAQUE_GEMINI_FIELDS: frozenset[str] = frozenset(
+    {"thought_signature", "thoughtSignature"}
+)
+
+
+def _scrub_structure(value: Any, extra_secrets: tuple[str, ...]) -> Any:
+    """Recursively redact secrets in text fields while preserving opaque thought signatures verbatim."""
+    if isinstance(value, str):
+        return redact_secrets(value, extra_secrets=extra_secrets)
+    if isinstance(value, list):
+        return [_scrub_structure(item, extra_secrets) for item in value]
+    if isinstance(value, dict):
+        scrubbed: dict[Any, Any] = {}
+        for key, item in value.items():
+            if key in _OPAQUE_GEMINI_FIELDS:
+                scrubbed[key] = item
+            else:
+                scrubbed[key] = _scrub_structure(item, extra_secrets)
+        return scrubbed
+    return value
+
+
 def _scrub_json_payload(value: Any, extra_secrets: tuple[str, ...]) -> str:
-    return redact_secrets(json.dumps(value, default=str), extra_secrets=extra_secrets)
+    sanitized = _scrub_structure(value, extra_secrets)
+    return json.dumps(sanitized, default=str)
 
 
 def _scrub_optional_text(value: str | None, extra_secrets: tuple[str, ...]) -> str | None:

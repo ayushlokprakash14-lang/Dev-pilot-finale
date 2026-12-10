@@ -297,3 +297,241 @@ def test_gemini_error_taxonomy_and_serverless_history_roundtrip(tmp_path) -> Non
     assert len(contents) == 1
     assert isinstance(contents[0], types.Content)
     assert contents[0].parts[0].function_call.name == "read_file"
+
+
+
+def test_gemini_thought_signature_preserved_in_memory_and_sqlite_serverless_reload(
+    tmp_path, caplog
+) -> None:
+    """Verify full list_files -> tool response -> planner_turn preserves thought_signature without leakage."""
+    import base64
+    from app.agent import AgentOrchestrator
+    from app.agent.session import RunManager
+    from app.agent.store import SQLiteRunStore
+
+    sig_bytes = b"\x10\x20real-gemini-thought-sig-list_files\xff\x00"
+    sig_b64_fragment = base64.urlsafe_b64encode(sig_bytes).decode("ascii")[:6]
+    # Also include a synthetic secret matching part of base64 to prove opaque signatures aren't corrupted
+    api_secret = "AIzaTestSignatureSafetyKey123456789"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "existing.txt").write_text("hello", encoding="utf-8")
+
+    plan_resp = SimpleNamespace(
+        parsed=ExecutionPlan(
+            summary="Inspect workspace and create output.txt",
+            steps=["List files", "Create output.txt"],
+            expected_outcomes=["output.txt"],
+        ),
+        candidates=[],
+    )
+    list_content = types.Content(
+        role="model",
+        parts=[
+            types.Part(thought=True, text="I should inspect workspace files first."),
+            types.Part(
+                function_call=types.FunctionCall(name="list_files", args={"directory": "."}),
+                thought_signature=sig_bytes,
+            ),
+        ],
+    )
+    turn1_resp = SimpleNamespace(
+        candidates=[types.Candidate(content=list_content)],
+        function_calls=[types.FunctionCall(name="list_files", args={"directory": "."})],
+    )
+
+    sig_bytes_2 = b"\x99\x88second-turn-create-sig\x01"
+    create_content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                function_call=types.FunctionCall(
+                    name="create_file",
+                    args={"path": "output.txt", "content": "Created cleanly"},
+                ),
+                thought_signature=sig_bytes_2,
+            )
+        ],
+    )
+    turn2_resp = SimpleNamespace(
+        candidates=[types.Candidate(content=create_content)],
+        function_calls=[
+            types.FunctionCall(
+                name="create_file",
+                args={"path": "output.txt", "content": "Created cleanly"},
+            )
+        ],
+    )
+    done_resp = SimpleNamespace(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text="Created output.txt after inspecting workspace.")],
+                )
+            )
+        ],
+        function_calls=[],
+    )
+
+    # 1. Normal in-memory AgentOrchestrator multi-step run
+    class _RecordingModels(_FakeModels):
+        def __init__(self, outcomes: list[object]) -> None:
+            super().__init__(outcomes)
+            self.calls: list[dict[str, object]] = []
+
+        def generate_content(self, *, model: str, contents: object, config: object = None) -> object:
+            self.calls.append({"model": model, "contents": contents, "config": config})
+            return super().generate_content(model=model, contents=contents, config=config)
+
+    class _RecordingClient:
+        def __init__(self, responses: list[object]) -> None:
+            self.models = _RecordingModels(responses)
+
+    client_mem = _RecordingClient([plan_resp, turn1_resp, turn2_resp, done_resp])
+    settings_mem = Settings(
+        _env_file=None,
+        workspace_root=ws,
+        gemini_api_key=api_secret,
+        api_auth_token=sig_b64_fragment,
+        gemini_retry_backoff_seconds=0.0,
+    )
+    policy_mem = SecurityPolicy(workspace_guard=WorkspaceGuard(ws))
+    planner_mem = GeminiPlanner(settings=settings_mem, client=client_mem)
+
+    with caplog.at_level("INFO", logger="devpilot.planner"):
+        mem_result = AgentOrchestrator(
+            settings=settings_mem,
+            tool_registry=create_default_tool_registry(policy_mem),
+            security_policy=policy_mem,
+            planner=planner_mem,
+        ).run("List files then create output.txt")
+
+    assert mem_result.status == AgentState.COMPLETED
+    assert (ws / "output.txt").read_text(encoding="utf-8") == "Created cleanly"
+
+    # Turn 2 call (index 2: create_plan=0, turn1=1, turn2=2) must contain original signed list_files part
+    turn2_contents = client_mem.models.calls[2]["contents"]
+    assert isinstance(turn2_contents, list)
+    model_turns = [c for c in turn2_contents if getattr(c, "role", None) == "model"]
+    assert len(model_turns) == 1
+    assert len(model_turns[0].parts) == 2
+    assert model_turns[0].parts[0].thought is True
+    assert model_turns[0].parts[1].function_call.name == "list_files"
+    assert model_turns[0].parts[1].thought_signature == sig_bytes
+
+    # Diagnostic logging confirmed signatures without leaking raw signature or API key
+    assert "signed_fc_parts=1" in caplog.text
+    assert api_secret not in caplog.text
+    assert sig_bytes.decode("latin1") not in caplog.text
+    assert base64.urlsafe_b64encode(sig_bytes).decode("ascii") not in caplog.text
+
+    # 2. Serverless execution across SQLite persistent reloads between EVERY step
+    ws_srv = tmp_path / "ws_srv"
+    ws_srv.mkdir()
+    (ws_srv / "existing.txt").write_text("hello", encoding="utf-8")
+    db_path = tmp_path / "serverless_sig.db"
+
+    srv_calls: list[dict[str, object]] = []
+
+    class _StepCapturingModels:
+        def __init__(self, resp: object) -> None:
+            self._resp = resp
+
+        def generate_content(self, *, model: str, contents: object, config: object = None) -> object:
+            srv_calls.append({"model": model, "contents": contents, "config": config})
+            return self._resp
+
+    def _run_one_serverless_step(run_id: str, resp: object) -> object:
+        st = SQLiteRunStore(db_path)
+        s = Settings(
+            _env_file=None,
+            workspace_root=ws_srv,
+            run_db_path=db_path,
+            gemini_api_key=api_secret,
+            api_auth_token=sig_b64_fragment,
+            execution_mode="serverless",
+            gemini_retry_backoff_seconds=0.0,
+        )
+        rm = RunManager(run_store=st, execution_mode="serverless")
+        client = SimpleNamespace(models=_StepCapturingModels(resp))
+        return rm.step_run(
+            run_id,
+            settings=s,
+            planner_factory=lambda cfg: GeminiPlanner(settings=cfg, client=client),
+        )
+
+    init_store = SQLiteRunStore(db_path)
+    init_settings = Settings(
+        _env_file=None,
+        workspace_root=ws_srv,
+        run_db_path=db_path,
+        gemini_api_key=api_secret,
+        api_auth_token=sig_b64_fragment,
+        execution_mode="serverless",
+        gemini_retry_backoff_seconds=0.0,
+    )
+    started = RunManager(run_store=init_store, execution_mode="serverless").start_run(
+        "List files then create output.txt",
+        settings=init_settings,
+        planner_factory=lambda cfg: GeminiPlanner(settings=cfg, client=SimpleNamespace(models=_StepCapturingModels(plan_resp))),
+    )
+
+    _run_one_serverless_step(started.run_id, plan_resp)
+    _run_one_serverless_step(started.run_id, turn1_resp)  # executes list_files, persists signed turn1
+    _run_one_serverless_step(started.run_id, turn2_resp)  # reloads from SQLite, sends turn1 + tool resp
+    final_srv = _run_one_serverless_step(started.run_id, done_resp)
+
+    assert final_srv.status == AgentState.COMPLETED
+    assert final_srv.verified is True
+    assert (ws_srv / "output.txt").read_text(encoding="utf-8") == "Created cleanly"
+
+    # Inspect exact contents passed to Gemini on Turn 2 (index 2) after SQLite reload
+    reloaded_turn2_contents = srv_calls[2]["contents"]
+    model_msg_turn2 = [c for c in reloaded_turn2_contents if getattr(c, "role", None) == "model"][0]
+    assert len(model_msg_turn2.parts) == 2
+    assert model_msg_turn2.parts[0].thought is True
+    assert model_msg_turn2.parts[1].function_call.name == "list_files"
+    assert model_msg_turn2.parts[1].thought_signature == sig_bytes
+
+
+def test_gemini_corrupted_payload_fails_cleanly_and_bounded_history_pairs(tmp_path) -> None:
+    """Corrupted persisted model payload raises non-retryable error; bounded history keeps pairs intact."""
+    from app.agent.context import ContextManager
+    from app.agent.llm import ConversationMessage, GeminiPlanner, PlannedToolCall, PlannerError, ToolObservation
+
+    corrupted = ConversationMessage(
+        role="model",
+        tool_calls=[PlannedToolCall(name="list_files", arguments={"directory": "."})],
+        raw_model_content_payload={"parts": "corrupted-non-list"},
+    )
+    with pytest.raises(PlannerError) as exc_info:
+        GeminiPlanner._to_gemini_contents([corrupted])
+    assert exc_info.value.retryable is False
+    assert exc_info.value.error_code == "PLANNER_HISTORY_CORRUPTED"
+
+    ctx = ContextManager(max_history_chars=2_000, max_history_messages=4)
+    anchor = ConversationMessage(role="user", text="Objective")
+    old_model = ConversationMessage(
+        role="model",
+        text="Old",
+        tool_calls=[PlannedToolCall(name="list_files", arguments={"directory": "."})],
+    )
+    old_tool = ConversationMessage(
+        role="tool",
+        tool_results=[ToolObservation(tool_name="list_files", success=True, output={"entries": ["x" * 900]})],
+    )
+    recent_model = ConversationMessage(
+        role="model",
+        text="Recent",
+        tool_calls=[PlannedToolCall(name="read_file", arguments={"path": "a.txt"})],
+    )
+    recent_tool = ConversationMessage(
+        role="tool",
+        tool_results=[ToolObservation(tool_name="read_file", success=True, output={"content": "y" * 900})],
+    )
+    bounded = ctx.build_bounded_history([anchor, old_model, old_tool, recent_model, recent_tool])
+    # Tail never starts with an orphaned role='tool' function_response
+    tail_after_summary = bounded[2:]
+    if tail_after_summary:
+        assert tail_after_summary[0].role != "tool"

@@ -250,6 +250,9 @@ class ContextManager(BaseModel):
             budget -= msg_size
 
         tail.reverse()
+        # Never orphan a function_response ('tool') turn without its signed 'model' function_call turn.
+        while tail and tail[0].role == "tool":
+            tail.pop(0)
         summary_msg = ConversationMessage(
             role="user",
             text=f"[Context Summary — Earlier turns trimmed for budget]\n{self.summarize_context()}",

@@ -996,6 +996,7 @@ class AgentOrchestrator:
                 text=intent_summary,
                 tool_calls=turn.tool_calls,
                 raw_model_content=turn.raw_model_content,
+                raw_model_content_payload=turn.raw_model_content_payload,
             )
         )
 

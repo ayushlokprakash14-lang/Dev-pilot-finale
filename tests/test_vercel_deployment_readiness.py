@@ -876,3 +876,135 @@ def test_vercel_host_switch_blocked_auth_path_masking_and_rate_limiting(
         limited = client.post("/api/v1/agent/runs", json={"objective": "Three"}, headers=headers)
         assert limited.status_code == 429
         assert limited.json()["error"]["code"] == "RATE_LIMITED"
+
+
+
+def test_postgres_serverless_list_files_to_planner_turn_preserves_thought_signature() -> None:
+    """Verify full list_files -> tool observation -> subsequent planner_turn preserves thought_signature in Postgres."""
+    from types import SimpleNamespace
+    from google.genai import types
+    from app.agent.llm import ExecutionPlan, GeminiPlanner
+
+    sig_bytes = b"\x00\xab\xcdpostgres-list-files-signature\xef"
+    shared_db: dict[str, Any] = {
+        "runs": {},
+        "approval_tokens": {},
+        "workspaces": {},
+        "workspace_settings": {},
+        "workspace_files": {},
+    }
+
+    store_1 = PostgresRunStore(
+        "postgresql://user:dbpass@db.local:5432/devpilot",
+        connection_factory=lambda: FakePsycopgConnection(shared_db),
+    )
+    store_2 = PostgresRunStore(
+        "postgresql://user:dbpass@db.local:5432/devpilot",
+        connection_factory=lambda: FakePsycopgConnection(shared_db),
+    )
+
+    plan_resp = SimpleNamespace(
+        parsed=ExecutionPlan(
+            summary="Inspect files and create note.md",
+            steps=["List workspace", "Create note.md"],
+            expected_outcomes=["note.md"],
+        ),
+        candidates=[],
+    )
+    list_call_content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                function_call=types.FunctionCall(name="list_files", args={"directory": "."}),
+                thought_signature=sig_bytes,
+            )
+        ],
+    )
+    turn1_resp = SimpleNamespace(
+        candidates=[types.Candidate(content=list_call_content)],
+        function_calls=[types.FunctionCall(name="list_files", args={"directory": "."})],
+    )
+    turn2_resp = SimpleNamespace(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                name="create_file",
+                                args={"path": "note.md", "content": "# Done\n"},
+                            ),
+                            thought_signature=b"\x01create-sig",
+                        )
+                    ],
+                )
+            )
+        ],
+        function_calls=[
+            types.FunctionCall(
+                name="create_file",
+                args={"path": "note.md", "content": "# Done\n"},
+            )
+        ],
+    )
+    done_resp = SimpleNamespace(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text="Created note.md successfully.")],
+                )
+            )
+        ],
+        function_calls=[],
+    )
+
+    seen_turn2_contents: list[Any] = []
+
+    def _make_app(run_store: PostgresRunStore, resp: Any, capture: bool = False) -> Any:
+        cfg = Settings(
+            _env_file=None,
+            database_url="postgresql://user:dbpass@db.local:5432/devpilot",
+            storage_backend="postgres",
+            execution_mode="serverless",
+            gemini_api_key="AIzaFakePostgresTestKey1234567890",
+            gemini_retry_backoff_seconds=0.0,
+        )
+        application = create_app(cfg, run_store_override=run_store)
+
+        class _SingleStepModels:
+            def generate_content(self, *, model: str, contents: object, config: object = None) -> object:
+                if capture:
+                    seen_turn2_contents.append(contents)
+                return resp
+
+        fake_client = SimpleNamespace(models=_SingleStepModels())
+        application.state.planner_factory = lambda s: GeminiPlanner(settings=s, client=fake_client)
+        return application
+
+    # Instance 1 queues run and executes plan + list_files turn
+    with TestClient(_make_app(store_1, plan_resp)) as c1:
+        run_id = c1.post("/api/v1/agent/runs", json={"objective": "Create note.md"}).json()["run_id"]
+        assert c1.post(f"/api/v1/agent/runs/{run_id}/step").status_code == 200
+    with TestClient(_make_app(store_1, turn1_resp)) as c1_turn1:
+        step1 = c1_turn1.post(f"/api/v1/agent/runs/{run_id}/step")
+        assert step1.status_code == 200
+
+    # Independent cold instance 2 reloads persisted Postgres history and invokes Turn 2
+    with TestClient(_make_app(store_2, turn2_resp, capture=True)) as c2_turn2:
+        step2 = c2_turn2.post(f"/api/v1/agent/runs/{run_id}/step")
+        assert step2.status_code == 200
+
+    # Finalize in cold instance 2
+    with TestClient(_make_app(store_2, done_resp)) as c2_done:
+        final = c2_done.post(f"/api/v1/agent/runs/{run_id}/step").json()
+        assert final["status"] == "completed"
+        assert final["verified"] is True
+
+    assert len(seen_turn2_contents) == 1
+    sent_contents = seen_turn2_contents[0]
+    model_contents = [c for c in sent_contents if getattr(c, "role", None) == "model"]
+    assert len(model_contents) == 1
+    assert model_contents[0].parts[0].function_call.name == "list_files"
+    assert model_contents[0].parts[0].thought_signature == sig_bytes

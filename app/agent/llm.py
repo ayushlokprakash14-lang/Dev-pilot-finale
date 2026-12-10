@@ -57,16 +57,24 @@ class ConversationMessage(BaseModel):
     raw_model_content: Any = Field(default=None, exclude=True)
     raw_model_content_payload: dict[str, Any] | None = None
 
+    @staticmethod
+    def _dump_raw_content(raw_content: Any) -> dict[str, Any] | None:
+        if raw_content is None:
+            return None
+        model_dump = getattr(raw_content, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump(mode="json", exclude_none=True)
+                return dumped if isinstance(dumped, dict) else None
+            except Exception:
+                return None
+        if isinstance(raw_content, Mapping):
+            return dict(raw_content)
+        return None
+
     def model_post_init(self, __context: Any) -> None:
         if self.raw_model_content is not None and self.raw_model_content_payload is None:
-            model_dump = getattr(self.raw_model_content, "model_dump", None)
-            if callable(model_dump):
-                try:
-                    dumped = model_dump(mode="json", exclude_none=True)
-                    if isinstance(dumped, dict):
-                        self.raw_model_content_payload = dumped
-                except Exception:
-                    self.raw_model_content_payload = None
+            self.raw_model_content_payload = self._dump_raw_content(self.raw_model_content)
 
 
 class PlannerTurn(BaseModel):
@@ -79,6 +87,13 @@ class PlannerTurn(BaseModel):
     is_complete: bool = False
     revised_plan: ExecutionPlan | None = None
     raw_model_content: Any = Field(default=None, exclude=True)
+    raw_model_content_payload: dict[str, Any] | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.raw_model_content is not None and self.raw_model_content_payload is None:
+            self.raw_model_content_payload = ConversationMessage._dump_raw_content(
+                self.raw_model_content
+            )
 
 
 class AgentPlanner(ABC):
@@ -315,9 +330,66 @@ class GeminiPlanner(AgentPlanner):
         return "\n".join(texts)
 
     @staticmethod
+    def _count_content_signatures(content: Any) -> tuple[int, int]:
+        """Return (total_function_call_parts, signed_function_call_parts) without reading values."""
+        parts = getattr(content, "parts", None) or []
+        total_fc = 0
+        signed_fc = 0
+        for part in parts:
+            if getattr(part, "function_call", None) is not None:
+                total_fc += 1
+                sig = getattr(part, "thought_signature", None)
+                if sig:
+                    signed_fc += 1
+        return total_fc, signed_fc
+
+    @classmethod
+    def _inspect_and_log_outbound_contents(
+        cls, contents: list[types.Content], sources: list[str]
+    ) -> None:
+        """Emit non-sensitive diagnostic logs verifying functionCall thought_signature integrity."""
+        total_fc = 0
+        signed_fc = 0
+        missing_positions: list[str] = []
+        for idx, content in enumerate(contents):
+            if getattr(content, "role", None) != "model":
+                continue
+            parts = getattr(content, "parts", None) or []
+            for part_idx, part in enumerate(parts):
+                fc = getattr(part, "function_call", None)
+                if fc is not None:
+                    total_fc += 1
+                    if getattr(part, "thought_signature", None):
+                        signed_fc += 1
+                    else:
+                        fc_name = getattr(fc, "name", None) or "unknown"
+                        missing_positions.append(f"pos={idx + 1}:part={part_idx}:{fc_name}")
+
+        logger.info(
+            "Gemini request contents prepared: turns=%d model_fc_parts=%d signed_fc_parts=%d model_sources=%s",
+            len(contents),
+            total_fc,
+            signed_fc,
+            ",".join(sources) if sources else "none",
+        )
+        if missing_positions:
+            logger.warning(
+                "Gemini outbound history contains unsigned functionCall parts (%s)",
+                ", ".join(missing_positions),
+            )
+
+    @staticmethod
     def _to_gemini_contents(history: list[ConversationMessage]) -> list[types.Content]:
+        contents, _ = GeminiPlanner._to_gemini_contents_with_sources(history)
+        return contents
+
+    @staticmethod
+    def _to_gemini_contents_with_sources(
+        history: list[ConversationMessage],
+    ) -> tuple[list[types.Content], list[str]]:
         contents: list[types.Content] = []
-        for msg in history:
+        model_sources: list[str] = []
+        for idx, msg in enumerate(history):
             if msg.role == "user":
                 contents.append(
                     types.Content(
@@ -327,14 +399,46 @@ class GeminiPlanner(AgentPlanner):
                 )
             elif msg.role == "model":
                 if msg.raw_model_content is not None:
-                    contents.append(msg.raw_model_content)
+                    if isinstance(msg.raw_model_content, types.Content):
+                        contents.append(msg.raw_model_content)
+                    else:
+                        try:
+                            contents.append(types.Content.model_validate(msg.raw_model_content))
+                        except Exception as exc:
+                            logger.error(
+                                "Failed to validate in-memory raw_model_content at turn=%d (%s)",
+                                idx,
+                                type(exc).__name__,
+                            )
+                            raise PlannerError(
+                                "In-memory Gemini model response payload is invalid.",
+                                retryable=False,
+                                error_code="PLANNER_HISTORY_CORRUPTED",
+                            ) from exc
+                    model_sources.append("raw")
                 elif msg.raw_model_content_payload is not None:
                     try:
                         contents.append(types.Content.model_validate(msg.raw_model_content_payload))
-                        continue
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.error(
+                            "Failed to reconstruct persisted Gemini model turn at turn=%d (%s)",
+                            idx,
+                            type(exc).__name__,
+                        )
+                        raise PlannerError(
+                            "Persisted Gemini model response payload is corrupted and cannot preserve thought signatures.",
+                            retryable=False,
+                            error_code="PLANNER_HISTORY_CORRUPTED",
+                        ) from exc
+                    model_sources.append("payload")
                 else:
+                    if msg.tool_calls:
+                        logger.warning(
+                            "Reconstructing model turn=%d from simplified fallback without raw_model_content "
+                            "(tool_calls=%s lack thought_signature)",
+                            idx,
+                            [c.name for c in msg.tool_calls],
+                        )
                     parts: list[types.Part] = []
                     if msg.text:
                         parts.append(types.Part.from_text(text=msg.text))
@@ -346,6 +450,7 @@ class GeminiPlanner(AgentPlanner):
                             )
                         )
                     contents.append(types.Content(role="model", parts=parts))
+                    model_sources.append("fallback")
             elif msg.role == "tool":
                 parts = []
                 for obs in msg.tool_results:
@@ -365,7 +470,7 @@ class GeminiPlanner(AgentPlanner):
                         )
                     )
                 contents.append(types.Content(role="user", parts=parts))
-        return contents
+        return contents, model_sources
 
     def _generate_plan_with_prompt(self, *, prompt: str, system_instruction: str) -> ExecutionPlan:
         try:
@@ -478,7 +583,8 @@ class GeminiPlanner(AgentPlanner):
     ) -> PlannerTurn:
         """Request the next reasoning step or tool call from Gemini."""
         gemini_tools = self._build_gemini_tools(tools)
-        contents = self._to_gemini_contents(history)
+        contents, model_sources = self._to_gemini_contents_with_sources(history)
+        self._inspect_and_log_outbound_contents(contents, model_sources)
 
         config_kwargs: dict[str, Any] = {
             "system_instruction": self._EXECUTION_SYSTEM_PROMPT,
@@ -499,6 +605,15 @@ class GeminiPlanner(AgentPlanner):
                 if candidates and getattr(candidates[0], "content", None) is not None
                 else None
             )
+            if candidate_content is not None:
+                resp_fc, resp_signed = self._count_content_signatures(candidate_content)
+                resp_parts = len(getattr(candidate_content, "parts", None) or [])
+                logger.info(
+                    "Gemini response received: parts=%d function_call_parts=%d signed_fc_parts=%d",
+                    resp_parts,
+                    resp_fc,
+                    resp_signed,
+                )
             text_output = (
                 self._extract_text_parts(candidate_content)
                 if candidate_content is not None
