@@ -409,20 +409,6 @@ class RunManager:
                     status_code=409,
                 )
 
-            if orchestrator is None:
-                if settings is None:
-                    raise DevPilotError(
-                        "Cannot reconstruct orchestrator without server settings.",
-                        error_code="CONFIGURATION_ERROR",
-                        status_code=500,
-                    )
-                orchestrator = self._build_orchestrator(
-                    settings,
-                    planner_factory=planner_factory,
-                    workspace_backend=workspace_backend,
-                )
-                self._orchestrators[run_id] = orchestrator
-
             if approval_id in session.consumed_approval_ids:
                 raise DevPilotError(
                     "Approval token has already been used.",
@@ -447,6 +433,22 @@ class RunManager:
                     error_code="APPROVAL_MISMATCH",
                     status_code=409,
                 )
+
+            # Only build the orchestrator (and its Gemini client) after the request is valid,
+            # so invalid or stale approvals fail with a 4xx instead of a configuration 500.
+            if orchestrator is None:
+                if settings is None:
+                    raise DevPilotError(
+                        "Cannot reconstruct orchestrator without server settings.",
+                        error_code="CONFIGURATION_ERROR",
+                        status_code=500,
+                    )
+                orchestrator = self._build_orchestrator(
+                    settings,
+                    planner_factory=planner_factory,
+                    workspace_backend=workspace_backend,
+                )
+                self._orchestrators[run_id] = orchestrator
 
             if self._store is not None:
                 self._store.consume_approval_token(
