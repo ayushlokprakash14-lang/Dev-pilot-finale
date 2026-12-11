@@ -1,0 +1,17 @@
+name: publish-check
+on: push
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe write access
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          echo ok > .publish-check
+          git add .publish-check
+          git commit -m "Probe write access"
+          git push
