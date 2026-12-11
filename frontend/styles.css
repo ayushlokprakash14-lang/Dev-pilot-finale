@@ -33,6 +33,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   font-family: var(--sans);
@@ -135,6 +139,23 @@ body {
 .pill dd {
   margin: 0;
   font-weight: 600;
+}
+
+.build-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.build-label {
+  font-weight: 600;
+}
+
+.build-info {
+  font-family: var(--mono);
+  word-break: break-all;
 }
 
 .status-ok {
@@ -362,7 +383,7 @@ textarea {
 .btn-secondary {
   background: var(--surface);
   color: var(--text);
-  border-color: var(--border);
+  border: 1px solid var(--border);
 }
 
 .btn-secondary:hover:not(:disabled) {
