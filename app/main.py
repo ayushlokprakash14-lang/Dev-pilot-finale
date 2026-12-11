@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.agent import AgentOrchestrator, AgentRunResult, RunManager, SQLiteRunStore
-from app.config import Settings, WorkspaceConfigStore, get_settings
+from app.config import Settings, WorkspaceConfigStore, get_settings, resolve_build_identifier
 from app.models.common import (
     AgentRunRequest,
     ApprovalDecisionRequest,
@@ -426,6 +426,7 @@ def create_app(
             return SystemInfoResponse(
                 app_name=current_settings.app_name,
                 app_version=current_settings.app_version,
+                build_id=resolve_build_identifier(),
                 environment=current_settings.environment,
                 gemini_configured=current_settings.is_gemini_configured,
                 gemini_model=current_settings.gemini_model,
