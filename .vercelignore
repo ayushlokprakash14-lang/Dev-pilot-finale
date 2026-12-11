@@ -8,9 +8,6 @@ __pycache__/
 !.env.example
 .devpilot/
 tests/
-agent_challenge/
-phase6_demo/
-hello.txt
 logs/
 *.log
 .git/
