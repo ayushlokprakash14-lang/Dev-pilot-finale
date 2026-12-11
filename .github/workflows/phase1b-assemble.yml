@@ -1,0 +1,31 @@
+name: phase1b-assemble
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: phase1b-connector-words
+          fetch-depth: 0
+      - name: Apply patch and verify blob ids
+        env:
+          P1: "H4sICLxnHGsCA2Nvbm5lY3Rvci1maXgucGF0Y2gA7VlZc9vIEX7nr5jADwJMEqaOlWQlyi4tUS5VydKurDjrkAwEAgMSMQgwmIGOlfTft7sHx4CHjjipcm0MVRHAYKa7p4+vu0d+GASs3R6Hkrlv3NnszRVPwyD0XBkmcf7CU3t2y0aPfm6Esc9v2Fu+zbf4lm2vr290Rps7bL3T2d7aarTb7SfoN5rN5lM8fvqJtTd3dlrbrIm3jW0GI855r3vofOqdHx99xtu7j2yfpdz2kuksjLjZYK+YG/ss5kCKjTMuBHMlE7fTURKx2J1ywYI0mcIP5+0gSadsliaC2w3m/PK3s4veoXN03n3/oXd6AazqtFPj0uz/83IQD+/WW+vbnQfr8n5gwNDA0MYGxv0ajK1pQ2uGBeQ/fv7w7uzEOewdnCwhPRiZPg/uvcgV4j7IYg/1QQ/WQDTNfrf9D7f9mzPMHzrtt87wtQWEm6/Yz5EbxqwXj6NQTFgSSB4zEUrBRlxec3iRE858DrRTUjP7wm+vk9QnTeG3lLtKOUjNNFxWCMA8N4q4z341WgyGSTqa6LPPhmWzLvOSOOaeTFJGFEORq97VdW43ms7B2elp7+Di7Nz5+9n54cc9NMNvPBZc9oVMh6CPcsBsNBlcd+qGl6HkMFraEKgrjOfGSLTaSMpllsZLhsSSsTAe10al+2VhaOLK+Tm8Tut6EnqT+kgoy4GHRpOMdlAoTjCkycJYpomfeRxUh9toMZGQcWJ+A199HksKDVQxDmvqZaDxGGleT8DYENxohUSyf2eJ5L7NzmB+WllKsCSObuE9i6VaQmyQECz"
+          P2: "MF4HFTrsfjk/fV4Z73GZ3pY1KM1Q2etAC4KB7siIAVjj5wBxYegSBQBe9Xxfjs0HKJkq1AMIHkUcW/XJxP+Vykvj5TdyH01nEp6Di6kncGwRBW9ubCEFbu5utHUQg2BJzQuHINLwK3chRdjBxy3sMtGKx9l/ZKEmivVwe8iyWS4dXxGOabrG/sI1qGEKIYiVKrnlqWuAQzLk4P/503D0pdk6RU/nVshVzYVYnDz7hHB8Cth0fHffOnbPTk8+gRTvIomjqSm+ixFoQCQnfoS3RpKRBfChUWzzjvYg2ZoAek1TSN4Bb40ERtUilO7sbqNLdzmZrYwt1qnDlbPQv8M/win/Ks4D5zhXli5Xrk/Q/i9zYkRAYwhQ8CkjnAH7KLfeqDeTK7+MkmxaJbDp109sWe62NST4TxQi/mYEU3HeSTIJncTFsMKVy4qzM7bgAsqlThhRJ0WIoETkBBK90U3iGqG5VkVc5CNzZPTtNYr6n4YRhnCuBS1DWo5xgIkgiMDcktTnkbbEwyEPfi7ibQgBXhE/dKeCYjgDmY9FqMQS15eBDslWUBQom4DOPPb4EacwcMAsM1JHWWoZDFekluKewiZCRsjaOCRlGkZ7vITeB1pOFDKRpuXqRbhgBiqDh+mQytqdMx5pstzOsJkKpAMLcgDEnLqmBx9mUQz7lJtKwNDPiBcYoJhr2n3788yA25mbo3OHW3wPqw8UpI3CDL9Uw0i3tjvG+CNJ1GhTXCicFuAXEeGr0LwfG2vDHlUVFiySy6oTyUCJ69jhNspm5bqE8igOPwBzoz9UqjbVCF4Bm8VoxX8VbfV2U4PncNZQAo6auJx"
+          P3: "3wlWkIfpEH7zxmyAwgv59HbTrU8QN8paeIsAzcaBSOsyQTZXn0piqIBCu4sNEthU5SwBnCKOKMjZ5Xki6m7zE/9GTFHhR296Bg8u0PkHKau5tbrfXNl8Jk4bOSoqiAwFKmAu10JLX0nRfrlX7R0+r1qw1Q4YcAgiYutuZW4lUUmftzVivSVaM9v8Jxfd/UJ29YZcJBW5cU98tRMnyViqzFAIIKDmV4EZlFKgTA9Z1sLGEG1J/KyEtgQGOgjLIiyaCmW7kMPPZN0I7OzVpOOZcJsXIu38xfwEmGccYXZ5BlVFWK+rSe4Sd5mfe0nyxYfd1q1Uz6CK/Flm2Bn6/3vJILKejX0ftO1DFkMKk636cn5f3vjhfs8m3PtoPRlj/6Yb3e/z6DjOqCnzER4WCjs9vaZE28rW/uFqUoLaOfAGpgZ5rBU8oDnmJCrpCvUKcppzNn5soJwZ/yhwrtNEm8BGAb1OEnXDUTJdG8kwSgK7tEEWXjMLi1DTQKKH9axyAcwS8pF1kk7dom1Zjod4Y2v8Js7/GiVGziX7nHgpmjChcHvRHrcJANiLi+44oibtSMZVtt5qB+Afg817kWBRFDFdKOR5zqoJi5WG6V8K5XFWUtgTAK4du74V6GUkJLHptamaSqzn3jAESVnF2SDrwJ9768yTV9ybBCYou99+WE3zhRNnUv9Z6Satb9/mMEsdoqPs/7GM2kSUON6ELtCwwq9qzsjajEWs6zIJeDEXXaoJh+xQRVE/P0Ar6YdaSRSW484LuIQWqdfwGTDmCOuRpH9w2Ptk0hoStNv9x0nFGft3+3GhEN9B9jjxmLW11FVx1XqNDFl"
+          P4: "ejAhQpNfPCSKIE0PYi1uqZjdwbxKooPS8at1jemoFUO9kw1matn0Uw6s9MIoxGY6jFL7Q7iwbLUXaNTwklpErTEU6tIHdBZaMzMtVcdutYsLCSUAVeTsb7CtlpXoH/S4whwEE9BIi75/kWaQZqGNOhCBRELKA0K2PE1DdLZH54RkuFso6A8LPpGBcwQuk6a6YFaoKp+vvVVqKb62vxQjipnTY8GTGMwDXaDqScJqPGFAGrRBryn4E2xn93ip2KrmuQI29oriVABmHrIDZ8nL2gOJXQAYPLuGFz3I7xy++Dsw88nPahElq3Iz7TpbBRtM5fXIKkI6IaX57cAuiDh4B4wx0VqELvmx5Jbl+U0K6WrI1uqJ6tER8ShB1cGUNWd6qNhrJj1PcV9T3HPSXEJnvwAqkYzbEXmstv/d26rkg6EkMcnSeRrOsrBApHh69T0PU1862niqHt88nSOOHIjwZfTTGaYBgSoB88uFvuwQlnUvgRJFhOIufEtmya+YoBRYRs18mVCwFVVm6axm0tZdGhCucivTidW9GI068lWjA625v8rOd+gqXNqFC+JrqA3S6pj8uoc7j/PV+OUc7ngkPq/PC/f4xSePpql6mRWJCia9LzcVPBk+ek8paU5Jn/QjFTb5XPBVhks11qOsei5REyd/OajWoZam4Rrf5wkVXjXf7P3UjT1titX8Yu6rrFa89Km632xzFZWpJYrt9k333ORyP+TPPoCxFLZkxYIlRNd3y8Snp5IST7CmGVw9Q00TwSU+Ukh/XPpeWeKOm3Mc5AUzSKj5IeWtbPKYqHV+B06lthzNSUAAA=="
+        run: |
+          set -euo pipefail
+          printf '%s%s%s%s' "$P1" "$P2" "$P3" "$P4" | base64 -d | gunzip > /tmp/fix.patch
+          sha256sum /tmp/fix.patch
+          git apply --whitespace=nowarn /tmp/fix.patch
+          test "$(git hash-object app/verification/verifier.py)" = "1120b37f4a06f4b7f3d7b55395d148d10803d359"
+          test "$(git hash-object tests/test_verification_content.py)" = "fb4db5101d2114141219ef698eda2d63123935e8"
+          git config user.name "phase1b publisher"
+          git config user.email "actions@users.noreply.github.com"
+          git add app/verification/verifier.py tests/test_verification_content.py
+          git commit -m "Phase 1b: do not read 'function called X' as a symbol named 'called'"
+          git push origin HEAD:phase1b-connector-words
