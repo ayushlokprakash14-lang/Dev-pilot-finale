@@ -1,3 +1,0 @@
-| Method & Path | Description |
-| --- | --- |
-| `GET /` | Public |

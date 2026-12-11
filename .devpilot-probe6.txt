@@ -1,1 +1,0 @@
-X-DevPilot-Token or Authorization: Bearer <token>
