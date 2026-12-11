@@ -208,3 +208,138 @@ def test_test_file_must_reference_promised_function(tmp_path) -> None:
         "tests/test_core.py does not reference declared function slugify." in item
         for item in result.verification_results[0].evidence
     )
+
+
+def test_function_called_name_is_not_read_as_symbol_called(tmp_path) -> None:
+    """The connector word "called" must not be taken as a promised symbol name."""
+    plan = ExecutionPlan(
+        summary="Create `verifcheck/core.py` with a function called `hex_luma`",
+        steps=["Create `verifcheck/core.py`", "Create `tests/test_verifcheck.py`"],
+        expected_outcomes=["`hex_luma` implemented in `verifcheck/core.py`"],
+    )
+    turns = [
+        PlannerTurn(
+            tool_calls=[
+                PlannedToolCall(
+                    name="create_file",
+                    arguments={
+                        "path": "verifcheck/core.py",
+                        "content": "def hex_luma(hex_color):\n    return 0.0\n",
+                    },
+                ),
+                PlannedToolCall(
+                    name="create_file",
+                    arguments={
+                        "path": "tests/test_verifcheck.py",
+                        "content": (
+                            "from verifcheck.core import hex_luma\n\n"
+                            "def test_hex_luma():\n"
+                            "    assert hex_luma('#000000') == 0.0\n"
+                        ),
+                    },
+                ),
+            ]
+        ),
+        PlannerTurn(is_complete=True, final_answer="Created verifcheck and its tests."),
+    ]
+
+    result = _run(
+        tmp_path,
+        "Create `verifcheck/core.py` with a function called `hex_luma` that returns the "
+        "hex luminance of a color, and create `tests/test_verifcheck.py` with pytest tests.",
+        plan,
+        turns,
+    )
+
+    assert result.status == AgentState.COMPLETED
+    assert result.verified is True
+
+
+def test_missing_function_called_name_fails_with_real_name_only(tmp_path) -> None:
+    """A missing function named after "called" fails on that name, never on "called"."""
+    plan = ExecutionPlan(
+        summary="Create `verifcheck/core.py` with a function called `hex_luma`",
+        steps=["Create `verifcheck/core.py`", "Create `tests/test_verifcheck.py`"],
+        expected_outcomes=["`hex_luma` implemented in `verifcheck/core.py`"],
+    )
+    turns = [
+        PlannerTurn(
+            tool_calls=[
+                PlannedToolCall(
+                    name="create_file",
+                    arguments={
+                        "path": "verifcheck/core.py",
+                        "content": "def other_helper():\n    return 0\n",
+                    },
+                ),
+                PlannedToolCall(
+                    name="create_file",
+                    arguments={
+                        "path": "tests/test_verifcheck.py",
+                        "content": "def test_placeholder():\n    assert True\n",
+                    },
+                ),
+            ]
+        ),
+        PlannerTurn(is_complete=True, final_answer="Created verifcheck and its tests."),
+    ]
+
+    result = _run(
+        tmp_path,
+        "Create `verifcheck/core.py` with a function called `hex_luma` that returns the "
+        "hex luminance of a color, and create `tests/test_verifcheck.py` with pytest tests.",
+        plan,
+        turns,
+    )
+
+    assert result.status == AgentState.FAILED
+    assert result.verified is False
+    assert result.stop_reason == "declared function hex_luma not found in any modified file."
+    assert "called" not in result.stop_reason
+
+
+def test_class_named_connector_is_not_read_as_symbol_named(tmp_path) -> None:
+    """The class keyword and the connector word "named" resolve to the real class name."""
+    plan = ExecutionPlan(
+        summary="Create `greet/core.py` with a class named `Greeter`",
+        steps=["Create `greet/core.py`", "Create `tests/test_greet.py`"],
+        expected_outcomes=["`Greeter` defined in `greet/core.py`"],
+    )
+    turns = [
+        PlannerTurn(
+            tool_calls=[
+                PlannedToolCall(
+                    name="create_file",
+                    arguments={
+                        "path": "greet/core.py",
+                        "content": "class Greeter:\n    def greet(self):\n        return 'hi'\n",
+                    },
+                ),
+                PlannedToolCall(
+                    name="create_file",
+                    arguments={
+                        "path": "tests/test_greet.py",
+                        "content": (
+                            "from greet.core import Greeter\n\n"
+                            "def test_greeter():\n"
+                            "    assert Greeter().greet() == 'hi'\n"
+                        ),
+                    },
+                ),
+            ]
+        ),
+        PlannerTurn(is_complete=True, final_answer="Created greet and its tests."),
+    ]
+
+    result = _run(
+        tmp_path,
+        "Create `greet/core.py` with a class named `Greeter` that greets, and add pytest "
+        "tests in `tests/test_greet.py`.",
+        plan,
+        turns,
+    )
+
+    assert result.status == AgentState.COMPLETED
+    assert result.verified is True
+    evidence = result.verification_results[0].evidence
+    assert not any("named" in item for item in evidence)
