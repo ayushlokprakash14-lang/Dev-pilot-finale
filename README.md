@@ -7,4 +7,124 @@
 ## Key Capabilities & Current Scope
 
 ### Implemented & Verified
-- **Autonomous Planning & Execution Loop:** Uses Google Gemini (`gemini-3.5-flash-lite` via `google-genai`) to build structured `ExecutionPlan` objects, select registered workspace tools (`list_files`, `read_file`, `create_file`, `edit_file`, `delete_file`), observe results, adapt plans (`replan) ¤°…¹¡•¬…ÑÕ…°İ½É­ÍÁ…”ÍÑ…Ñ”‰•™½É”É•Á½ÉÑ¥¹œ½µÁ±•Ñ¥½¸¸(´€¨©áÁ±¥¥ĞÁÁÉ½Ù…°€˜M…™”I•ÍÕµÁÑ¥½¸è¨¨!%!€µÉ¥Í¬µÕÑ…Ñ¥½¹Ì€¡‘•±•Ñ•}™¥±•€¤Á…ÕÍ”•á•ÕÑ¥½¸¥¸…İ…¥Ñ¥¹}…ÁÁÉ½Ù…±€°ÍÑ½É”Í¥¹±”µÕÍ”Í•ÉÙ•ÈµÍ¥‘”…ÁÁÉ½Ù…°Ñ½­•¹Ì€¡…ÁÁÉ½Ù…±}Ñ½­•¹Í€¤°Ù…±¥‘…Ñ”•á…ĞÑ½½°½…ÉÕµ•¹Ğ¥¹Ñ•É¥Ñä°…¹É•ÍÕµ”Í…™•±ä½¸•áÁ±¥¥ĞÕÍ•È…ÕÑ¡½É¥é…Ñ¥½¸€¡½È¡…±Ğ½¸É•©•Ñ¥½¸€¼…¹•±±…Ñ¥½¸¤¸(´€¨©%¹‘•Á•¹‘•¹ĞY•É¥™¥…Ñ¥½¸€¡=‰©•Ñ¥Ù•Y•É¥™¥•É€€¼]½É­ÍÁ…•¥±•Y•É¥™¥•É€¤è¨¨¥ÍÑ¥¹Õ¥Í¡•ÌÁ±…¹¹•°•á•ÕÑ•°…¹Ù•É¥™¥•É•ÍÕ±ÑÌ‘¥É•Ñ±ä……¥¹ÍĞ…ÑÕ…°İ½É­ÍÁ…”ÍÑ½É…”‰•™½É”µ…É­¥¹œ…¹äÉÕ¸½µÁ±•Ñ•‘€¸(´€¨©Õ…°MÑ½É…”€˜IÕ¹Ñ¥µ”5½‘•Ìè¨¨(€€´€¨©1½…°5½‘”€¡±½…±€¤è¨¨ME1¥Ñ”€¡ÉÕ¹Ì¹‘‰€¤°)M=8İ½É­ÍÁ…”½¹™¥œ°±½…°‘¥Í¬]½É­ÍÁ…•Õ…É‘€°…¹‰…­É½Õ¹Ñ¡É•…İ½É­•È•á•ÕÑ¥½¸¸(€€´€¨©Y•É•°M•ÉÙ•É±•ÍÌ€¬A½ÍÑÉ•ME05½‘”€¡Á½ÍÑÉ•Í€€¬Í•ÉÙ•É±•ÍÍ€¤è¨¨ÕÉ…‰±”9•½¸½A½ÍÑÉ•ME0ÍÑ½É…”€¡A½ÍÑÉ•ÍIÕ¹MÑ½É•€°A½ÍÑÉ•Í]½É­ÍÁ…•	…­•¹‘€¤İ¥Ñ Í¡½ÉĞ•á•ÕÑ¥½¸±•…Í•Ì€¡…ÅÕ¥É•}ÉÕ¹}±•…Í•€¤°ÍÑ…Ñ•±•ÍÌÍÑ•À•á•ÕÑ¥½¸€¡A=MP€½…Á¤½ØÄ½…•¹Ğ½ÉÕ¹Ì½íÉÕ¹}¥‘ô½ÍÑ•Á€¤°Í¥¹±”µÑÕÉ¸…ÁÁÉ½Ù…°½¹Ñ¥¹Õ…Ñ¥½¸°…¹€½İ½É­ÍÁ…•Ì¼ñ¥ù€Ù¥ÉÑÕ…°İ½É­ÍÁ…”¥Í½±…Ñ¥½¸¸(€€´€¨©Á¡•µ•É…°Y•É•°…±±‰…¬è¨¨]¡•¸‘•Á±½å•½¸Y•É•°İ¥Ñ¡½ÕĞ„A½ÍÑÉ•ÌUI0°™…±±Ì‰…¬Í…™•±äÑ¼€½ÑµÀ½‘•ÙÁ¥±½Ñ}ÉÕ¹Ñ¥µ•€™½ÈU$‘¥…¹½ÍÑ¥Ìİ¡¥±”‘¥Í…‰±¥¹œ…É‰¥ÑÉ…Éä¡½ÍĞ‘¥É•Ñ½ÉäÍİ¥Ñ¡¥¹œ¸(´€¨©M•ÕÉ¥Ñä½¹ÑÉ½±Ìè¨¨A…Ñ ÑÉ…Ù•ÉÍ…°ÁÉ•Ù•¹Ñ¥½¸€¡]½É­ÍÁ…•Õ…É‘€€˜Y¥ÉÑÕ…±]½É­ÍÁ…•Õ…É‘€¤°ÁÉ½Ñ•Ñ•µÁ…Ñ ‰±½­Ì€¡€¹•¹Ù€°€¹¥Ñ€°€¹‘•ÙÁ¥±½Ñ€¤°½ÁÑ¥½¹…°½¹ÍÑ…¹ĞµÑ¥µ”Ñ½­•¸…ÕÑ¡•¹Ñ¥…Ñ¥½¸€¡YA%1=Q}A%}UQ!}Q=-9€¤°Í•É•ĞÉ•‘…Ñ¥½¸…É½ÍÌ±½Ì½•ÉÉ½ÉÌ½Í¹…ÁÍ¡½ÑÌ°Í±¥‘¥¹œµİ¥¹‘½ÜÁ•Èµ¥¹ÍÑ…¹”É…Ñ”±¥µ¥Ñ¥¹œ°…¹é•É¼…É‰¥ÑÉ…ÉäÍ¡•±°•á•ÕÑ¥½¸¸((ŒŒŒA±…¹¹•€¼áÑ•É¹…°1¥µ¥Ñ…Ñ¥½¹Ì(´€¨©1½¹œµIÕ¹¹¥¹œ)½‰Ì½¸Y•É•°è¨¨Y•É•°Í•ÉÙ•É±•ÍÌÉ•ÅÕ•ÍÑÌ¡…Ù”™¥¹¥Ñ”•á•ÕÑ¥½¸±¥µ¥ÑÌ€¡µ…áÕÉ…Ñ¥½¸è€ÌÀÁ€¥¸Ù•É•°¹©Í½¹€¤¸•ÙA¥±½Ğ…‘‘É•ÍÍ•ÌÑ¡¥ÌÑ¡É½Õ ÑÕÉ¸µ‰äµÑÕÉ¸€½ÍÑ•Á€½É¡•ÍÑÉ…Ñ¥½¸ìÉÕ¹ÌÉ•ÅÕ¥É¥¹œ±½¹œµ±¥Ù•‘…•µ½¹Ì°…É‰¥ÑÉ…Éä=LÍ¡•±±Ì°½È‘¥É•Ğ…•ÍÌÑ¼„‘•Ù•±½Á•ÈÌ±½…°éq€™¥±•ÍåÍÑ•´µÕÍĞÉÕ¸¥¸€¨©1½…°5½‘”¨¨¸(´€¨©±½‰…°I…Ñ”1¥µ¥Ñ¥¹œè¨¨	Õ¥±Ğµ¥¸É…Ñ”±¥µ¥Ñ¥¹œÕÍ•ÌÁ•Èµ¥¹ÍÑ…¹”Í±¥‘¥¹œİ¥¹‘½İÌ€¡YA%1=Q}IQ}1%5%Q}IEUMQM}AI}5%9UQ€¤ì‘¥ÍÑÉ¥‰ÕÑ•µÕ±Ñ¤µÉ•¥½¸Ñ¡É½ÑÑ±¥¹œ½¸Í•ÉÙ•É±•ÍÌÍ…±•ÌÉ•ÅÕ¥É•Ì…¸•áÑ•É¹…°•‘”ÍÑ½É”½ÈY•É•°¥É•İ…±°ÉÕ±•Ì¸((´´´((ŒŒÉ¡¥Ñ•ÑÕÉ”=Ù•ÉÙ¥•Ü((´…ÁÀ½µ…¥¸¹Áå€ƒŠP…ÍÑA$…ÁÁ±¥…Ñ¥½¸€¡…ÁÀ€ôÉ•…Ñ•}…ÁÀ ¥€¤°É•ÅÕ•ÍĞµ%µ¥‘‘±•İ…É”°Í±¥‘¥¹œµİ¥¹‘½ÜÉ…Ñ”±¥µ¥Ñ•È°Ñ½­•¸…ÕÑ °U$½ÍÑ…Ñ¥Œ¡½ÍÑ¥¹œ€¡P€½€°€½ÍÑ…Ñ¥Œ¼©€¤°¡•…±Ñ €˜‘¥…¹½ÍÑ¥Ì€¡€½¡•…±Ñ¡€°€½…Á¤½ØÄ½ÍåÍÑ•´½¥¹™½€¤°İ½É­ÍÁ…”É½ÕÑ•Ì°Íå¹¡É½¹½ÕÌ€½…Á¤½ØÄ½…•¹Ğ½ÉÕ¹€°…¹É
+- **Autonomous Planning & Execution Loop:** Uses Google Gemini (`gemini-2.5-flash` via `google-genai`) to build structured `ExecutionPlan` objects, select registered workspace tools (`list_files`, `read_file`, `create_file`, `edit_file`, `delete_file`), observe results, adapt plans (`replan`), and check actual workspace state before reporting completion.
+- **Explicit Approval & Safe Resumption:** `HIGH`-risk mutations (`delete_file`) pause execution in `awaiting_approval`, store single-use server-side approval tokens (`approval_tokens`), validate exact tool/argument integrity, and resume safely on explicit user authorization (or halt on rejection / cancellation).
+- **Independent Verification (`ObjectiveVerifier` / `WorkspaceFileVerifier`):** Distinguishes planned, executed, and verified results directly against actual workspace storage before marking any run `completed`.
+- **Dual Storage & Runtime Modes:**
+  - **Local Mode (`local`):** SQLite (`runs.db`), JSON workspace config, local disk `WorkspaceGuard`, and background thread worker execution.
+  - **Vercel Serverless + PostgreSQL Mode (`postgres` + `serverless`):** Durable Neon/PostgreSQL storage (`PostgresRunStore`, `PostgresWorkspaceBackend`) with short execution leases (`acquire_run_lease`), stateless step execution (`POST /api/v1/agent/runs/{run_id}/step`), single-turn approval continuation, and `/workspaces/<id>` virtual workspace isolation.
+  - **Ephemeral Vercel Fallback:** When deployed on Vercel without a Postgres URL, falls back safely to `/tmp/devpilot_runtime` for UI diagnostics while disabling arbitrary host directory switching.
+- **Security Controls:** Path traversal prevention (`WorkspaceGuard` & `VirtualWorkspaceGuard`), protected-path blocks (`.env`, `.git`, `.devpilot`), optional constant-time token authentication (`DEVPILOT_API_AUTH_TOKEN`), secret redaction across logs/errors/DB snapshots, sliding-window per-instance rate limiting, and zero arbitrary shell execution.
+
+### Planned / External Limitations
+- **Long-Running Jobs on Vercel:** Vercel serverless requests have finite execution limits (`maxDuration: 300` in `vercel.json`). DevPilot addresses this through turn-by-turn `/step` orchestration; runs requiring long-lived daemons, arbitrary OS shells, or direct access to a developer's local `C:\` filesystem must run in **Local Mode**.
+- **Global Rate Limiting:** Built-in rate limiting uses per-instance sliding windows (`DEVPILOT_RATE_LIMIT_REQUESTS_PER_MINUTE`); distributed multi-region throttling on serverless scales requires an external edge store or Vercel Firewall rules.
+
+---
+
+## Architecture Overview
+
+- `app/main.py` â€” FastAPI application (`app = create_app()`), request-ID middleware, sliding-window rate limiter, token auth, UI/static hosting (`GET /`, `/static/*`), health & diagnostics (`/health`, `/api/v1/system/info`), workspace routes, synchronous `/api/v1/agent/run`, and resumable/serverless `/api/v1/agent/runs/*` routes.
+- `app/config.py` â€” Typed `pydantic-settings` `Settings` (`DEVPILOT_` prefix, `.env` loading, `SecretStr` secrets, URL password extraction, Vercel `/tmp` defaults, Postgres URL detection).
+- `app/models/` â€” Request/response Pydantic models and structured `DevPilotError` hierarchy.
+- `app/security/` â€” `WorkspaceGuard` (local filesystem containment), `VirtualWorkspaceGuard` (cloud virtual containment), protected path rules, `SecurityPolicy`, and `redact_secrets`.
+- `app/storage/` â€” Storage abstraction (`WorkspaceBackend`, `LocalWorkspaceBackend`, `PostgresWorkspaceBackend`) and `PostgresRunStore` (PgBouncer-compatible `psycopg` persistence for runs, checkpoints, approvals, leases, and virtual workspaces).
+- `app/tools/` â€” `ToolRegistry` enforcing Pydantic argument schemas and risk gating (`list_files`, `read_file`, `create_file`, `edit_file`, `delete_file`).
+- `app/agent/` â€” `GeminiPlanner` (`llm.py`), `ContextManager` (`context.py`), `AgentOrchestrator` (`orchestrator.py`), `SQLiteRunStore` (`store.py`), and `RunManager` (`session.py`).
+- `app/verification/` â€” `WorkspaceFileVerifier` and `ObjectiveVerifier`.
+- `frontend/` â€” Dependency-free HTML/CSS/JS dashboard (`index.html`, `styles.css`, `app.js`).
+
+---
+
+## API Endpoints
+
+| Method & Path | Auth Required (when `DEVPILOT_API_AUTH_TOKEN` set) | Description |
+| --- | --- | --- |
+| `GET /` & `GET /static/*` | Public | Serves the DevPilot web console |
+| `GET /health` | Public | Non-sensitive health & readiness check |
+| `GET /api/v1/system/info` | Public (masks local disk paths when locked) | Gemini, Postgres, storage durability, runtime mode, auth status, and tools |
+| `GET /api/v1/workspace` | Protected | Active workspace label & switch readiness |
+| `PUT /api/v1/workspace` | Protected | Switch workspace directory (local) or virtual workspace ID (`postgres`) |
+| `GET /api/v1/workspace/files` | Protected | List files inside the active workspace |
+| `GET /api/v1/workspace/file` | Protected | Read line slices of a file inside the workspace |
+| `POST /api/v1/agent/run` | Protected | Run an objective synchronously |
+| `POST /api/v1/agent/runs` | Protected | Queue/create a persisted agent run (`202 Accepted`) |
+| `GET /api/v1/agent/runs` | Protected | List recent runs newest-first |
+| `GET /api/v1/agent/runs/{run_id}` | Protected | Inspect persisted run state, trace, and verification results |
+| `POST /api/v1/agent/runs/{run_id}/step` | Protected | Execute one leased serverless turn and checkpoint state |
+| `POST /api/v1/agent/runs/{run_id}/approval` | Protected | Approve or reject a pending `HIGH`-risk tool call |
+| `POST /api/v1/agent/runs/{run_id}/cancel` | Protected | Cancel an active/awaiting-approval run cleanly and revoke approvals |
+
+---
+
+## Environment Variables
+
+Configure via `.env` locally or **Vercel Project Settings -> Environment Variables** in production:
+
+| Variable | Required In Prod | Default | Purpose |
+| --- | --- | --- | --- |
+| `DEVPILOT_GEMINI_API_KEY` | **Yes** | unset | Google Gemini API key (server-side only; never exposed to browser) |
+| `POSTGRES_URL` (or `DATABASE_URL` / `DEVPILOT_DATABASE_URL`) | **Yes** (for durable persistence) | unset | Neon / PostgreSQL connection string (`postgresql://...?sslmode=require`) |
+| `DEVPILOT_API_AUTH_TOKEN` | **Recommended / Yes** | unset | Secret token required in `X-DevPilot-Token` or `Authorization: Bearer <token>` |
+| `DEVPILOT_GEMINI_MODEL` | No | `gemini-2.5-flash` | Gemini model ID |
+| `DEVPILOT_GEMINI_TIMEOUT_SECONDS` | No | `45.0` | HTTP request timeout per Gemini API call (`5.0`â€“`240.0`) |
+| `DEVPILOT_GEMINI_RETRY_BACKOFF_SECONDS` | No | `0.25` | Base exponential backoff delay for transient Gemini retries (`0.0`â€“`10.0`) |
+| `DEVPILOT_RATE_LIMIT_REQUESTS_PER_MINUTE` | No | `60` | Per-instance per-client sliding-window limit (`0` disables) |
+| `DEVPILOT_STORAGE_BACKEND` | No | `auto` | `auto`, `local`, or `postgres` |
+| `DEVPILOT_EXECUTION_MODE` | No | `auto` | `auto`, `local`, or `serverless` |
+| `DEVPILOT_MAX_AGENT_STEPS` | No | `30` | Maximum steps per run (`1`â€“`100`) |
+| `DEVPILOT_MAX_RETRIES` | No | `3` | Maximum retries per run (`0`â€“`10`) |
+| `DEVPILOT_MAX_CONSECUTIVE_PLANNING_FAILURES` | No | `2` | Circuit breaker for consecutive Gemini planning failures |
+
+---
+
+## Local Setup & Launch
+
+1. Create a virtual environment and install dependencies:
+   ```powershell
+   uv venv .venv --python 3.12
+   uv pip install -r requirements-dev.txt
+   ```
+   *(Or with standard `venv`: `python -m venv .venv`, `.venv\Scripts\Activate.ps1`, `pip install -r requirements-dev.txt`.)*
+
+2. Copy environment template and add your local Gemini key:
+   ```powershell
+   copy .env.example .env
+   ```
+
+3. Start DevPilot locally:
+   ```powershell
+   .venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000 --reload
+   ```
+   Open `http://127.0.0.1:8000/`.
+
+---
+
+## PostgreSQL / Neon & Vercel Deployment
+
+1. **Create a Neon Database:** Create a project at Neon (`https://console.neon.tech`) and copy the **Pooled** connection URI (`postgresql://...?sslmode=require`), or attach Vercel's official **Neon Integration** in **Vercel Dashboard -> Storage**.
+2. **Import Repo in Vercel:** Connect your GitHub repository in Vercel (`app/main.py`, `.python-version`, `requirements.txt`, `vercel.json`, and `.vercelignore` are preconfigured).
+3. **Set Vercel Environment Variables** for **Production** and **Preview**:
+   - `DEVPILOT_GEMINI_API_KEY`
+   - `POSTGRES_URL`
+   - `DEVPILOT_API_AUTH_TOKEN`
+   - *(Optional)* `DEVPILOT_ENVIRONMENT=production`
+4. **Redeploy:** Changing environment variables in Vercel does **not** update existing deployments automatically â€” trigger a **Redeploy** after saving variables.
+5. **Verify Live Console:** Check that the status bar shows **Backend: Online**, **Gemini: Ready**, **Database: PostgreSQL Connected**, **Storage: Durable (Postgres)**, **Runtime: Serverless (/step)**, and unlock protected API routes with your configured `DEVPILOT_API_AUTH_TOKEN`.
+
+---
+
+## Running Automated Tests
+
+```powershell
+# DevPilot full automated test suite (mocked Gemini; fake psycopg + real SQLite persistence)
+.venv\Scripts\pytest.exe -v
+
+# SmartCampus workspace challenge suite
+.venv\Scripts\pytest.exe agent_challenge -v
+
+# Frontend JavaScript syntax check
+node --check frontend/app.js
+```
+
+Note: Automated tests mock external Gemini calls and use an in-memory fake psycopg adapter (`FakePsycopgConnection`) for SQL adapter coverage unless explicitly run against a live Neon database and Gemini key.
