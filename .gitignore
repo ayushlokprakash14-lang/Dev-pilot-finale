@@ -26,6 +26,7 @@ htmlcov/
 # Logs & runtime artifacts
 logs/
 *.log
+*.db
 .devpilot/
 
 # IDE / OS

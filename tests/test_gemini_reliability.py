@@ -794,3 +794,130 @@ def test_live_gemini_multi_turn_create_read_verify_manual(tmp_path) -> None:
         content = (ws / "DESKPILOT_TEST.md").read_text(encoding="utf-8")
         assert "DeskPilot" in content
         assert "Vercel Cloud" in content
+
+
+def test_persisted_thought_signature_round_trip_is_byte_identical(tmp_path) -> None:
+    """Store scrub/JSON round trip keeps thought_signature bytes exact via google-genai mode=json."""
+    from app.agent import AgentSession
+    from app.agent.store import SQLiteRunStore
+    from app.agent.llm import PlannedToolCall
+
+    sig = b"\x00\xff\x10store-round-trip-signature\xfe\x01\x80"
+    content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                function_call=types.FunctionCall(name="read_file", args={"path": "README.md"}),
+                thought_signature=sig,
+            )
+        ],
+    )
+    payload = content.model_dump(mode="json")
+    serialized_sig = payload["parts"][0].get("thought_signature") or payload["parts"][0].get(
+        "thoughtSignature"
+    )
+    # google-genai already base64-encodes bytes under mode="json"; prove it here.
+    assert isinstance(serialized_sig, str)
+    assert base64.urlsafe_b64decode(serialized_sig) == sig
+
+    store = SQLiteRunStore(tmp_path / "signature_roundtrip.db")
+    session = AgentSession(
+        run_id="signature-roundtrip",
+        objective="Read README.md",
+        history=[
+            ConversationMessage(
+                role="model",
+                tool_calls=[PlannedToolCall(name="read_file", arguments={"path": "README.md"})],
+                raw_model_content=content,
+            )
+        ],
+    )
+    store.save_session(session, extra_secrets=("AIzaFakeSecretForScrub123456",))
+
+    restored = store.get_session(session.run_id)
+    assert restored is not None
+    assert restored.history[0].raw_model_content is None
+    assert restored.history[0].raw_model_content_payload is not None
+
+    contents = GeminiPlanner._to_gemini_contents(restored.history)
+    rebuilt_part = contents[0].parts[0]
+    assert rebuilt_part.function_call.name == "read_file"
+    assert rebuilt_part.thought_signature == sig
+
+
+def test_multi_step_reload_reconstructs_model_turns_from_payload_not_fallback(tmp_path) -> None:
+    """Persisted multi-step turns with payloads never take the unsigned from_function_call fallback."""
+    from app.agent import AgentSession
+    from app.agent.llm import PlannedToolCall, ToolObservation
+    from app.agent.store import SQLiteRunStore
+
+    sig_list = b"\x01list-files-signed\x02"
+    sig_create = b"\x03create-file-signed\x04"
+    list_content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                function_call=types.FunctionCall(name="list_files", args={"directory": "."}),
+                thought_signature=sig_list,
+            )
+        ],
+    )
+    create_content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                function_call=types.FunctionCall(
+                    name="create_file", args={"path": "note.txt", "content": "ok\n"}
+                ),
+                thought_signature=sig_create,
+            )
+        ],
+    )
+
+    store = SQLiteRunStore(tmp_path / "multi_step_fallback.db")
+    session = AgentSession(
+        run_id="multi-step-payload-only",
+        objective="List files then create note.txt",
+        steps_executed=2,
+        history=[
+            ConversationMessage(role="user", text="List files then create note.txt"),
+            ConversationMessage(
+                role="model",
+                tool_calls=[PlannedToolCall(name="list_files", arguments={"directory": "."})],
+                raw_model_content=list_content,
+            ),
+            ConversationMessage(
+                role="tool",
+                tool_results=[
+                    ToolObservation(tool_name="list_files", success=True, output={"entries": []})
+                ],
+            ),
+            ConversationMessage(
+                role="model",
+                tool_calls=[
+                    PlannedToolCall(name="create_file", arguments={"path": "note.txt", "content": "ok\n"})
+                ],
+                raw_model_content=create_content,
+            ),
+            ConversationMessage(
+                role="tool",
+                tool_results=[
+                    ToolObservation(tool_name="create_file", success=True, output={"path": "note.txt"})
+                ],
+            ),
+        ],
+    )
+    store.save_session(session)
+
+    restored = store.get_session(session.run_id)
+    assert restored is not None
+    assert all(msg.raw_model_content_payload is not None for msg in restored.history if msg.role == "model")
+
+    contents, model_sources = GeminiPlanner._to_gemini_contents_with_sources(restored.history)
+    assert model_sources == ["payload", "payload"]
+    assert "fallback" not in model_sources
+
+    model_turns = [c for c in contents if c.role == "model"]
+    assert len(model_turns) == 2
+    assert model_turns[0].parts[0].thought_signature == sig_list
+    assert model_turns[1].parts[0].thought_signature == sig_create

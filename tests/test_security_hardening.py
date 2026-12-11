@@ -148,6 +148,8 @@ def test_direct_resume_rejects_reused_approval_token(tmp_path) -> None:
     [
         "../outside.txt",
         "..\\outside.txt",
+        "nested\\..\\..\\outside.txt",
+        "C:\\Windows\\System32\\config",
         "nested/../../outside.txt",
         "bad\x00path.txt",
         "file.txt::$DATA",

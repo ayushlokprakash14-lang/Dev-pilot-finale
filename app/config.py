@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 from typing import Any, Literal
@@ -39,7 +40,7 @@ class Settings(BaseSettings):
 
     # Secrets loaded from environment only; SecretStr prevents accidental exposure.
     gemini_api_key: SecretStr | None = None
-    gemini_model: str = Field(default="gemini-2.5-flash", min_length=1, max_length=128)
+    gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1, max_length=128)
     gemini_timeout_seconds: float = Field(default=45.0, ge=5.0, le=240.0)
     gemini_retry_backoff_seconds: float = Field(default=0.25, ge=0.0, le=10.0)
     database_url: SecretStr | None = None
@@ -239,6 +240,29 @@ class WorkspaceConfigStore:
             tmp_path.write_text(serialized, encoding="utf-8")
             os.replace(tmp_path, self.config_path)
         return resolved
+
+
+def resolve_build_identifier() -> str:
+    """Return a short, non-secret build/commit label for the running deployment."""
+    for env_name, limit in (("VERCEL_GIT_COMMIT_SHA", 12), ("VERCEL_GIT_COMMIT_REF", 64)):
+        value = (os.environ.get(env_name) or "").strip()
+        if value:
+            return value[:limit]
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent.parent,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        value = result.stdout.strip() if result.returncode == 0 else ""
+        if value:
+            return value[:64]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
 
 
 @lru_cache
