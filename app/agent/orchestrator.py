@@ -890,6 +890,8 @@ class AgentOrchestrator:
             expectations=session.file_expectations,
             modified_files=session.modified_files,
             expected_outcomes=session.plan.expected_outcomes if session.plan else [],
+            plan_summary=session.plan.summary if session.plan else "",
+            plan_steps=session.plan.steps if session.plan else [],
             observed_paths=observed_paths,
             observed_directories=observed_directories,
             workspace_backend=self.workspace_backend,
@@ -900,7 +902,9 @@ class AgentOrchestrator:
             session.status = AgentState.FAILED
             session.verified = False
             session.error = verification.summary
-            session.stop_reason = verification.summary
+            session.stop_reason = (
+                verification.evidence[0] if verification.evidence else verification.summary
+            )
             session.final_summary = None
             self._record_log(
                 session,

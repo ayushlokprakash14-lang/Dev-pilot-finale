@@ -373,6 +373,100 @@ _READ_VERIFY_VERBS = re.compile(
     r"\b(read|inspect|confirm|verify|check|exist|exists)\b", re.IGNORECASE
 )
 
+# Content-level verification helpers. These only extract unambiguous, quoted identifiers
+# and never guess at symbol names from free-form prose.
+_QUOTED_FRAGMENT_RE = re.compile(r"`([^`\n]{1,160})`|\"([^\"\n]{1,160})\"|'([^'\n]{1,160})'")
+_SYMBOL_DECL_RE = re.compile(r"\b(def|class|function|func)\s+([A-Za-z_][A-Za-z0-9_]*)")
+_SYMBOL_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\(\)")
+_SYMBOL_CONTEXT_RE = re.compile(
+    r"\b(function|functions|class|classes|method|methods|implement|implements|"
+    r"implemented|define|defines|defined|export|exports|helper|helpers|api)\b",
+    re.IGNORECASE,
+)
+_TEST_REQUEST_RE = re.compile(r"\b(tests?|pytest|unit\s+tests?|test\s+files?)\b", re.IGNORECASE)
+_IDENTIFIER_ONLY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TRIVIAL_SYMBOL_WORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "must",
+        "new",
+        "not",
+        "of",
+        "on",
+        "or",
+        "should",
+        "that",
+        "the",
+        "then",
+        "this",
+        "to",
+        "will",
+        "with",
+        "pytest",
+        "python",
+        "json",
+        "yaml",
+        "true",
+        "false",
+        "none",
+        "null",
+        "self",
+        "test",
+        "tests",
+    }
+)
+_TEXT_FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".md",
+        ".txt",
+        ".json",
+        ".js",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".css",
+        ".html",
+        ".yaml",
+        ".yml",
+        ".ini",
+        ".toml",
+        ".cfg",
+        ".rst",
+    }
+)
+
+
+def _is_test_file(rel_path: str) -> bool:
+    """Return True when a path is a conventional test file path."""
+    parts = PurePosixPath(rel_path).parts
+    name = parts[-1].lower() if parts else ""
+    if any(part.lower() in {"tests", "test"} for part in parts[:-1]):
+        return True
+    return name.startswith("test_") or name.endswith("_test.py")
+
+
+def _is_trivial_symbol(name: str) -> bool:
+    return (
+        len(name) < 2
+        or name.lower() in _TRIVIAL_SYMBOL_WORDS
+        or not _IDENTIFIER_ONLY_RE.fullmatch(name)
+        or name in {"def", "class", "function", "func", "return", "import", "from"}
+    )
+
 
 class ObjectiveVerifier(BaseVerifier):
     """Independently compares the user objective against actual disk state and execution results."""
@@ -385,6 +479,8 @@ class ObjectiveVerifier(BaseVerifier):
         expectations: list[FileExpectation] | None = None,
         modified_files: list[str] | None = None,
         expected_outcomes: list[str] | None = None,
+        plan_summary: str = "",
+        plan_steps: list[str] | None = None,
         observed_paths: list[str] | None = None,
         observed_directories: list[str] | None = None,
         workspace_backend: WorkspaceBackend | None = None,
@@ -393,6 +489,8 @@ class ObjectiveVerifier(BaseVerifier):
         self.security_policy = security_policy
         self.workspace_backend = workspace_backend or LocalWorkspaceBackend(security_policy)
         self.expectations = expectations or []
+        self.plan_summary = plan_summary or ""
+        self.plan_steps = [s for s in (plan_steps or []) if isinstance(s, str)]
         self.modified_files = {_normalize_rel_token(p) for p in (modified_files or [])}
         self.expected_outcomes = expected_outcomes or []
         self.observed_paths = [
@@ -666,6 +764,162 @@ class ObjectiveVerifier(BaseVerifier):
 
         return resolved_targets
 
+    @staticmethod
+    def _sentence_around(text: str, start: int) -> str:
+        """Return the sentence that contains the given offset."""
+        begin = 0
+        for idx in range(start - 1, -1, -1):
+            if text[idx] in ".!?\n;":
+                begin = idx + 1
+                break
+        end = len(text)
+        for idx in range(start, len(text)):
+            if text[idx] in ".!?\n;":
+                end = idx
+                break
+        return text[begin:end]
+
+    def _plan_texts(self) -> list[str]:
+        return [self.plan_summary, *self.plan_steps, *self.expected_outcomes]
+
+    def _extract_promised_symbols(self) -> list[tuple[str, str]]:
+        """Extract unambiguous function/class names promised by the objective or plan."""
+        promised: dict[str, str] = {}
+
+        def _add(name: str, kind: str) -> None:
+            if _is_trivial_symbol(name):
+                return
+            if name not in promised:
+                promised[name] = kind
+
+        for text in [self.objective, *self._plan_texts()]:
+            for match in _SYMBOL_DECL_RE.finditer(text):
+                keyword = match.group(1).lower()
+                _add(match.group(2), "class" if keyword == "class" else "function")
+            for match in _SYMBOL_CALL_RE.finditer(text):
+                _add(match.group(1), "function")
+            for match in _QUOTED_FRAGMENT_RE.finditer(text):
+                raw = next((g for g in match.groups() if g is not None), "").strip()
+                if not _IDENTIFIER_ONLY_RE.fullmatch(raw):
+                    continue
+                sentence = self._sentence_around(text, match.start())
+                if _SYMBOL_CONTEXT_RE.search(sentence):
+                    _add(raw, "function")
+
+        return list(promised.items())
+
+    def _extract_promised_paths(self) -> list[str]:
+        """Extract quoted/backticked file paths the plan said it would create."""
+        promised: list[str] = []
+        for text in self._plan_texts():
+            for match in _QUOTED_FRAGMENT_RE.finditer(text):
+                raw = next((g for g in match.groups() if g is not None), "").strip()
+                if not raw or not _FILENAME_RE.fullmatch(raw):
+                    continue
+                suffix = PurePosixPath(_normalize_rel_token(raw)).suffix.lower()
+                if suffix not in _TEXT_FILE_EXTENSIONS:
+                    continue
+                norm = _normalize_rel_token(raw)
+                if norm not in promised:
+                    promised.append(norm)
+        return promised
+
+    def _collect_run_file_contents(self) -> tuple[dict[str, str], list[str]]:
+        """Read back every text file the run created or edited from the workspace backend."""
+        latest_action_by_path: dict[str, str] = {}
+        touched: list[str] = []
+        for exp in self.expectations:
+            norm = _normalize_rel_token(exp.path)
+            latest_action_by_path[norm] = exp.action
+            if norm not in touched:
+                touched.append(norm)
+        for path in self.modified_files:
+            norm = _normalize_rel_token(path)
+            if norm not in touched:
+                touched.append(norm)
+
+        contents: dict[str, str] = {}
+        failures: list[str] = []
+        for rel_path in sorted(touched, key=str.lower):
+            if latest_action_by_path.get(rel_path) == "delete_file":
+                continue
+            try:
+                canonical_rel = self.security_policy.validate_virtual_path(rel_path)
+            except DevPilotError:
+                # Security validation is already reported by the deliverable checks.
+                continue
+            if PurePosixPath(canonical_rel).suffix.lower() not in _TEXT_FILE_EXTENSIONS:
+                continue
+            stat = self.workspace_backend.stat_path(canonical_rel)
+            if not stat.exists or not stat.is_file:
+                continue
+            try:
+                content, _size_bytes, _sha256 = self.workspace_backend.read_verified_file(
+                    canonical_rel
+                )
+            except (OSError, UnicodeDecodeError, FileNotFoundError):
+                continue
+            if not content.strip():
+                failures.append(
+                    f"declared file {canonical_rel} is empty or whitespace-only."
+                )
+                continue
+            contents[canonical_rel] = content
+        return contents, failures
+
+    def _verify_content_requirements(self) -> list[str]:
+        """Check file contents for non-empty content, promised symbols, and test references."""
+        contents, failures = self._collect_run_file_contents()
+        promised_symbols = self._extract_promised_symbols()
+
+        for rel_path in self._extract_promised_paths():
+            try:
+                canonical_rel = self.security_policy.validate_virtual_path(rel_path)
+            except DevPilotError:
+                continue
+            stat = self.workspace_backend.stat_path(canonical_rel)
+            if not stat.exists or not stat.is_file:
+                failures.append(f"declared file {canonical_rel} was not created.")
+
+        for name, kind in promised_symbols:
+            pattern = re.compile(rf"\b{re.escape(name)}\b")
+            if not any(pattern.search(content) for content in contents.values()):
+                failures.append(
+                    f"declared {kind} {name} not found in any modified file."
+                )
+
+        positive_objective = self._positive_text(self.objective)
+        supported_function_names = [
+            name for name, kind in promised_symbols if kind == "function"
+        ]
+        if _TEST_REQUEST_RE.search(positive_objective) and supported_function_names:
+            test_paths = sorted(
+                (
+                    rel_path
+                    for rel_path in contents
+                    if _is_test_file(rel_path)
+                ),
+                key=str.lower,
+            )
+            if not test_paths:
+                failures.append(
+                    "objective requests tests, but no test file was created or edited."
+                )
+            else:
+                for name in supported_function_names:
+                    pattern = re.compile(rf"\b{re.escape(name)}\b")
+                    if not any(pattern.search(contents[path]) for path in test_paths):
+                        subject = (
+                            f"test file {test_paths[0]}"
+                            if len(test_paths) == 1
+                            else f"test files {', '.join(test_paths)}"
+                        )
+                        failures.append(
+                            f"{subject} does not reference declared function {name}."
+                        )
+
+        return failures
+
     def verify(self) -> VerificationResult:
         """Verify both disk/storage mutations and whether objective deliverables were achieved."""
         disk_result = WorkspaceFileVerifier(
@@ -771,6 +1025,18 @@ class ObjectiveVerifier(BaseVerifier):
                 status=status,
                 summary=summary,
                 evidence=missing_or_incomplete + evidence,
+            )
+
+        content_failures = self._verify_content_requirements()
+        if content_failures:
+            return VerificationResult(
+                check_name="objective_and_workspace_verification",
+                status=VerificationStatus.FAILED,
+                summary=(
+                    "Objective verification failed "
+                    f"({len(content_failures)} unmet content check(s))."
+                ),
+                evidence=content_failures + evidence,
             )
 
         summary = disk_result.summary
