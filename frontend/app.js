@@ -29,6 +29,7 @@
     storageStatus: document.getElementById("storage-status"),
     executionModeStatus: document.getElementById("execution-mode-status"),
     authStatus: document.getElementById("auth-status"),
+    buildInfo: document.getElementById("build-info"),
     approvalPolicyStatus: document.getElementById("approval-policy-status"),
     limitsStatus: document.getElementById("limits-status"),
     workspacePath: document.getElementById("workspace-path"),
@@ -637,6 +638,11 @@
         els.executionModeStatus.className = "status-text";
       }
 
+      if (els.buildInfo) {
+        els.buildInfo.textContent = info.build_id || "unknown";
+        els.buildInfo.title = `Deployment build: ${info.build_id || "unknown"}`;
+      }
+
       if (els.authStatus) {
         if (!state.authRequired) {
           els.authStatus.textContent = "Open";
@@ -833,8 +839,8 @@
     }
   }
 
-  async function restoreSessionOnLoad() {
-    const runs = await loadRecentRuns();
+  async function restoreSessionOnLoad(preloadedRuns = null) {
+    const runs = preloadedRuns ?? (await loadRecentRuns());
     const storedId = loadStoredRunId();
     if (storedId) {
       await selectRun(storedId);
@@ -1059,6 +1065,7 @@
     if (state.authRequired && !getStoredApiToken().trim()) {
       return;
     }
-    await Promise.all([loadWorkspaceFiles(), restoreSessionOnLoad()]);
+    const recentRuns = await loadRecentRuns();
+    await Promise.all([loadWorkspaceFiles(), restoreSessionOnLoad(recentRuns)]);
   })();
 })();
