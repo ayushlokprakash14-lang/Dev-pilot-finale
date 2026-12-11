@@ -377,6 +377,26 @@ _READ_VERIFY_VERBS = re.compile(
 # and never guess at symbol names from free-form prose.
 _QUOTED_FRAGMENT_RE = re.compile(r"`([^`\n]{1,160})`|\"([^\"\n]{1,160})\"|'([^'\n]{1,160})'")
 _SYMBOL_DECL_RE = re.compile(r"\b(def|class|function|func)\s+([A-Za-z_][A-Za-z0-9_]*)")
+# Plain English often sits between the declaration keyword and the real name
+# ("a function called X", "a class named Y"). A connector word is never a symbol name.
+_CONNECTOR_WORDS: frozenset[str] = frozenset(
+    {
+        "called",
+        "defined",
+        "named",
+        "return",
+        "returns",
+        "returning",
+        "taking",
+        "that",
+        "takes",
+        "which",
+        "with",
+    }
+)
+# Connectors that introduce a name, so the next identifier is the symbol name even
+# when it is not quoted. Other connectors only count when the name is quoted.
+_NAMING_CONNECTORS: frozenset[str] = frozenset({"called", "named", "defined"})
 _SYMBOL_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\(\)")
 _SYMBOL_CONTEXT_RE = re.compile(
     r"\b(function|functions|class|classes|method|methods|implement|implements|"
@@ -463,6 +483,7 @@ def _is_trivial_symbol(name: str) -> bool:
     return (
         len(name) < 2
         or name.lower() in _TRIVIAL_SYMBOL_WORDS
+        or name.lower() in _CONNECTOR_WORDS
         or not _IDENTIFIER_ONLY_RE.fullmatch(name)
         or name in {"def", "class", "function", "func", "return", "import", "from"}
     )
@@ -782,6 +803,24 @@ class ObjectiveVerifier(BaseVerifier):
     def _plan_texts(self) -> list[str]:
         return [self.plan_summary, *self.plan_steps, *self.expected_outcomes]
 
+    def _symbol_after_connector(self, text: str, start: int, connector: str) -> str | None:
+        """Return the real symbol name that follows a connector word, if it is clear.
+
+        Naming connectors ("called", "named", "defined") take the next identifier in the
+        same sentence. Other connectors ("that", "with", "returning") only count when the
+        next identifier is quoted, so prose is still never guessed into a symbol name.
+        """
+        tail = text[start : start + 80]
+        for idx, char in enumerate(tail):
+            if char in ".!?;\n":
+                tail = tail[:idx]
+                break
+        if connector in _NAMING_CONNECTORS:
+            match = re.search(r"[`\"']?([A-Za-z_][A-Za-z0-9_]*)", tail)
+            return match.group(1) if match else None
+        match = re.match(r"\s*[`\"']([A-Za-z_][A-Za-z0-9_]*)[`\"']", tail)
+        return match.group(1) if match else None
+
     def _extract_promised_symbols(self) -> list[tuple[str, str]]:
         """Extract unambiguous function/class names promised by the objective or plan."""
         promised: dict[str, str] = {}
@@ -795,7 +834,13 @@ class ObjectiveVerifier(BaseVerifier):
         for text in [self.objective, *self._plan_texts()]:
             for match in _SYMBOL_DECL_RE.finditer(text):
                 keyword = match.group(1).lower()
-                _add(match.group(2), "class" if keyword == "class" else "function")
+                kind = "class" if keyword == "class" else "function"
+                name = match.group(2)
+                if name.lower() in _CONNECTOR_WORDS:
+                    name = self._symbol_after_connector(text, match.end(), name.lower())
+                    if name is None:
+                        continue
+                _add(name, kind)
             for match in _SYMBOL_CALL_RE.finditer(text):
                 _add(match.group(1), "function")
             for match in _QUOTED_FRAGMENT_RE.finditer(text):
