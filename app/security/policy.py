@@ -75,9 +75,33 @@ class WorkspaceGuard:
             )
         return raw_str
 
+    @staticmethod
+    def _validate_cross_platform_path_shape(raw_str: str) -> None:
+        """Reject traversal and foreign absolute forms when treating / and \\ as separators."""
+        normalized = raw_str.replace("\\", "/")
+        segments = [segment for segment in normalized.split("/") if segment not in ("", ".")]
+        if ".." in segments:
+            raise WorkspaceBoundaryError(
+                "Path escapes the configured workspace boundary.",
+                details={"requested_path": raw_str if not normalized.startswith("/") else "<external>"},
+            )
+        # UNC share paths (\\server\share) normalize to //server/share.
+        if normalized.startswith("//"):
+            raise WorkspaceBoundaryError(
+                "Path escapes the configured workspace boundary.",
+                details={"requested_path": "<external>"},
+            )
+        # Windows drive-letter absolute paths (C:\ or C:/) are external to this host.
+        if re.fullmatch(r"[A-Za-z]:([/].*)?", normalized):
+            raise WorkspaceBoundaryError(
+                "Path escapes the configured workspace boundary.",
+                details={"requested_path": "<external>"},
+            )
+
     def resolve_path(self, candidate: str | Path) -> Path:
         """Resolve a relative or absolute path and ensure it remains inside workspace_root."""
         raw_str = self._validate_raw_path_syntax(candidate)
+        self._validate_cross_platform_path_shape(raw_str)
         raw_path = Path(raw_str)
         try:
             resolved = (
