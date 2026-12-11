@@ -69,6 +69,7 @@ class SystemInfoResponse(BaseModel):
 
     app_name: str
     app_version: str
+    build_id: str | None = None
     environment: str
     gemini_configured: bool
     gemini_model: str
