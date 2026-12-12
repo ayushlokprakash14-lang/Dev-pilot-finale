@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>DevPilot — Autonomous Engineering Agent</title>
     <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/devices.css" />
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -345,6 +346,33 @@
           <ul id="recent-runs-list" class="file-list file-list-scroll"></ul>
         </section>
 
+        <section class="card" aria-labelledby="devices-heading">
+          <div class="card-header">
+            <h2 id="devices-heading">Devices</h2>
+            <span id="devices-count" class="badge badge-neutral">0</span>
+          </div>
+          <p class="muted-text">
+            Pair a laptop once. It connects out to DevPilot, so no inbound port is opened on that laptop.
+          </p>
+          <div class="form-actions">
+            <button type="button" id="pair-device-btn" class="btn btn-secondary btn-sm">
+              Pair device
+            </button>
+            <button type="button" id="refresh-devices-btn" class="btn btn-secondary btn-sm">
+              Refresh devices
+            </button>
+          </div>
+          <div id="pairing-code-box" class="summary-box" role="status" aria-live="polite" hidden>
+            <span class="field-label">Pairing code (valid for 5 minutes)</span>
+            <code id="pairing-code-value" class="mono-muted">------</code>
+            <p id="pairing-code-hint" class="muted-text">
+              Run on the laptop: <code>deskpilot-agent pair &lt;code&gt; --folder &lt;path&gt;</code>
+            </p>
+          </div>
+          <p id="devices-empty" class="muted-text">No devices paired yet.</p>
+          <ul id="devices-list" class="file-list"></ul>
+        </section>
+
         <section class="card" aria-labelledby="modified-files-heading">
           <div class="card-header">
             <h2 id="modified-files-heading">Modified Files</h2>
@@ -378,5 +406,6 @@
     </main>
 
     <script src="/static/app.js" defer></script>
+    <script src="/static/devices.js" defer></script>
   </body>
 </html>
