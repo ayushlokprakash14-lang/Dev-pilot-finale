@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from fastapi import FastAPI, Query, Request, status
@@ -20,6 +20,11 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.agent import AgentOrchestrator, AgentRunResult, RunManager, SQLiteRunStore
 from app.config import Settings, WorkspaceConfigStore, get_settings, resolve_build_identifier
+from app.local_agent import (
+    LocalAgentStore,
+    build_local_agent_store,
+    create_local_agent_router,
+)
 from app.models.common import (
     AgentRunRequest,
     ApprovalDecisionRequest,
@@ -223,6 +228,8 @@ def create_app(
     settings: Settings | None = None,
     *,
     run_store_override: Any | None = None,
+    local_agent_store_override: LocalAgentStore | None = None,
+    local_agent_clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     """Application factory creating a configured FastAPI instance."""
     base_settings = settings or get_settings()
@@ -275,9 +282,24 @@ def create_app(
     application.state.active_sync_runs = 0
     application.state.rate_limiter = _SlidingWindowRateLimiter()
     application.state.run_store = run_store
+    application.state.local_agent_store = (
+        local_agent_store_override
+        if local_agent_store_override is not None
+        else build_local_agent_store(resolved_settings, run_store)
+    )
+    application.state.local_agent_clock = local_agent_clock or (
+        lambda: datetime.now(timezone.utc)
+    )
     application.state.run_manager = RunManager(
         run_store=run_store,
         execution_mode=execution_mode,
+    )
+
+    application.include_router(
+        create_local_agent_router(
+            authorize=_authorize_api_request,
+            enforce_rate_limit=_enforce_rate_limit,
+        )
     )
 
     application.add_middleware(
