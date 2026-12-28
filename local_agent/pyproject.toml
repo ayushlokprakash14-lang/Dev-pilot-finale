@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deskpilot-agent"
+version = "0.1.0"
+description = "Outbound-only DeskPilot agent that lists files in one approved folder."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+deskpilot-agent = "local_agent.cli:main"
+
+[tool.setuptools]
+packages = ["local_agent"]
+package-dir = { "local_agent" = "." }
